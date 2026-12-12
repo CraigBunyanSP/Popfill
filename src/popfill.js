@@ -86,8 +86,9 @@ export class PopFill {
     this.lists = SHAPES.map(() => ({ ids: new Uint32Array(capacity), n: 0, dirty: false }));
     this.recent = [];            // recently spawned slots (bloom parents)
 
-    this.setShapes(shapes ?? SHAPES.filter((s) => s.id !== 'bead').map((s) => s.id));
+    this.setShapes(shapes ?? ['roundel']);
     this.setPalette(palette);
+    this.uprightMask = SHAPES.reduce((m, sh, i) => (sh.upright ? m | (1 << i) : m), 0);
     this._initGpu();
     this.resize();
   }
@@ -585,7 +586,7 @@ export class PopFill {
     f.set([...this.gridOrigin, this.gridCell], 12);
     u.set([...this.gridDims, this.capacity], 16);
     f.set([p.relaxation, this.time, shake, p.maxSpeed], 20);
-    f.set([p.cohesion, p.spinDamping, 0, 0], 24);
+    f.set([p.cohesion, p.spinDamping, this.uprightMask, 0], 24);
     this.device.queue.writeBuffer(this.simUniform, 0, b);
   }
 

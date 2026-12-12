@@ -28,7 +28,7 @@ URL options: `?palette=candy`, `?shapes=daisy,heart`, `?capacity=12000`,
 | Shake   | Shake     | S        | B |
 | Clear   | Clear     | C        | Back |
 | Replay the reference sequence | Replay | R | Start |
-| Toggle a shape | shape chips | 1 to 7 | |
+| Toggle a shape | shape chips | 1 to 9 | |
 | Hide panel | ☰ | H | |
 
 ## Driving it from buttons
@@ -78,8 +78,11 @@ or `input.bindPad(4, 'fill')`.
   strip lights) is built in; load your own Radiance `.hdr` with the panel button,
   by dropping it on the page, or with `system.loadHdri(file)`. The equirect image
   gets a mip chain so blurrier levels stand in for diffuse light.
-- `src/shapes.js`: procedural puffy shapes built from a 2D outline `r(theta)`.
-  Add a shape by pushing an entry to `SHAPES` (petals, star, any star-shaped polygon).
+- `src/shapes.js`: procedural puffy shapes built from a 2D outline `r(theta)`, plus
+  extruded logos built from a baked distance field. The default shape is the extruded
+  Seymourpowell roundel (`roundel`), with a two-tone `badge` variant (logo embossed on a
+  disc). Logos settle upright so they stay readable. Add a shape by pushing an entry to
+  `SHAPES`. To swap the logo, run `python3 scripts/bake-logo.py <logo.png> src/logo-sdf.js`.
 - `src/palette.js`: weighted petal and centre palettes. "Blossom" is sampled from the
   reference clip.
 

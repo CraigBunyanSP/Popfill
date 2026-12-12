@@ -40,7 +40,7 @@ struct Sim {
   grid: vec4f,       // origin xyz, cell size
   dims: vec4u,       // nx, ny, nz, capacity
   p1: vec4f,         // relaxation, time, shake impulse, max speed
-  p2: vec4f,         // cohesion, spin damping, -, -
+  p2: vec4f,         // cohesion, spin damping, upright shape bitmask (as float), -
 };
 
 @group(0) @binding(0) var<uniform> sim: Sim;
@@ -227,6 +227,11 @@ fn finalize(@builtin(global_invocation_id) gid: vec3u) {
     // Settle with the face toward the viewer (+z), like flowers pressed against glass.
     let nrm = qrot(p.q, vec3f(0.0, 0.0, 1.0));
     w += cross(nrm, vec3f(0.0, 0.0, 1.0)) * sim.p0.z * 40.0 * dt;
+    // Logos also settle upright so they stay readable.
+    if (((u32(sim.p2.z) >> (p.col.z & 255u)) & 1u) != 0u) {
+      let up = qrot(p.q, vec3f(0.0, 1.0, 0.0));
+      w += cross(up, vec3f(0.0, 1.0, 0.0)) * sim.p0.z * 30.0 * dt;
+    }
   } else {
     w *= 1.0 - sim.p2.y * 0.08;
   }

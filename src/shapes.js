@@ -8,6 +8,8 @@
 // To add a shape: push an entry into SHAPES with an `outline(theta)` that
 // returns a radius (any scale; it is normalised), plus optional options.
 
+import { LOGO_SDF } from './logo-sdf.js';
+
 const TAU = Math.PI * 2;
 
 // ---------- outline builders ----------
@@ -85,6 +87,10 @@ function heartPoints(n = 160) {
 // ---------- registry ----------
 
 export const SHAPES = [
+  // Extruded Seymourpowell roundel, built from a baked distance field (see scripts/bake-logo.py).
+  { id: 'roundel', label: 'SP', sdf: LOGO_SDF, depth: 0.2, bevel: 0.075, reach: 1.05, upright: true },
+  // Same logo embossed on a solid disc, two-tone (body = petal colour, logo = centre colour).
+  { id: 'badge', label: 'SP badge', sdf: LOGO_SDF, backing: true, depth: 0.16, raise: 0.08, bevel: 0.06, reach: 1.05, upright: true },
   { id: 'daisy', label: 'Daisy', outline: petals(5, { c: 0.56, a: 0.44 }), thickness: 0.46, cup: 0.1, bead: 0.31, ridge: 0.14 },
   { id: 'blossom', label: 'Blossom', outline: petals(6, { c: 0.6, a: 0.36, core: 0.4 }), thickness: 0.4, cup: 0.16, bead: 0.28, ridge: 0.12 },
   { id: 'clover', label: 'Clover', outline: petals(4, { c: 0.5, a: 0.5 }), thickness: 0.48, cup: 0.08, bead: 0.31, ridge: 0.16 },
@@ -108,7 +114,115 @@ const spow = (x, e) => Math.sign(x) * Math.pow(Math.abs(x), e);
  * Build an interleaved mesh: [px,py,pz, nx,ny,nz, part, ao] per vertex.
  * part 0 = body (petal colour), 1 = bead (centre colour).
  */
-export function buildShapeMesh(shape, { segU = 72, segV = 16 } = {}) {
+export function buildShapeMesh(shape, opts = {}) {
+  if (shape.sdf) return buildSdfMesh(shape, opts);
+  return buildOutlineMesh(shape, opts);
+}
+
+/** Decode a baked SDF into a bilinear sampler f(x, y) in logo units (outer radius 1, negative inside). */
+export function sdfSampler({ size, extent, range, data }) {
+  const bin = atob(data);
+  const g = new Float32Array(size * size);
+  for (let i = 0; i < g.length; i++) g[i] = ((bin.charCodeAt(i) - 127.5) / 127.5) * range;
+  return (x, y) => {
+    const fx = ((x + extent) / (2 * extent)) * (size - 1);
+    const fy = ((y + extent) / (2 * extent)) * (size - 1);
+    if (fx < 0 || fy < 0 || fx > size - 1 || fy > size - 1) return range;
+    const i = Math.min(size - 2, Math.floor(fx)), j = Math.min(size - 2, Math.floor(fy));
+    const u = fx - i, v = fy - j;
+    const a = g[j * size + i], b = g[j * size + i + 1], c = g[(j + 1) * size + i], d = g[(j + 1) * size + i + 1];
+    return (a * (1 - u) + b * u) * (1 - v) + (c * (1 - u) + d * u) * v;
+  };
+}
+
+/**
+ * Extrude a 2D distance field: front and back height sheets with a rounded bevel,
+ * meeting at the outline. Grid vertices just outside the shape are snapped onto
+ * the zero contour, so the silhouette is smooth even on a coarse grid.
+ */
+function buildSdfMesh(shape, { grid = shape.backing ? 96 : 76 } = {}) {
+  const { sdf, depth = 0.15, bevel = 0.07, reach = 1.12, backing = false, raise = 0.08 } = shape;
+  const logo = sdfSampler(sdf);
+  // Silhouette field: the logo itself, or a disc behind it for the badge variant.
+  const f = backing ? (x, y) => Math.hypot(x, y) - 1 : logo;
+  const ext = sdf.extent, n = grid;
+  const step = (2 * ext) / n;
+  const P = []; // per grid vertex: [x, y, d]
+  for (let j = 0; j <= n; j++)
+    for (let i = 0; i <= n; i++) {
+      let x = -ext + i * step, y = -ext + j * step, d = f(x, y);
+      P.push([x, y, d]);
+    }
+  const at = (i, j) => j * (n + 1) + i;
+  const keep = [];
+  for (let j = 0; j < n; j++)
+    for (let i = 0; i < n; i++) {
+      const c = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
+      if (c.some((k) => P[k][2] < 0)) keep.push(c);
+    }
+  // Snap used outside vertices onto the contour (two Newton steps along the gradient).
+  const used = new Set(keep.flat());
+  const e = step * 0.25;
+  for (const k of used) {
+    let [x, y, d] = P[k];
+    if (d < 0) continue;
+    for (let it = 0; it < 3; it++) {
+      const gx = (f(x + e, y) - f(x - e, y)) / (2 * e), gy = (f(x, y + e) - f(x, y - e)) / (2 * e);
+      const gl = Math.hypot(gx, gy) || 1;
+      d = f(x, y);
+      x -= (gx / gl) * d; y -= (gy / gl) * d;
+    }
+    P[k] = [x, y, 0];
+  }
+  const round = (d, b) => { const s = Math.min(1, Math.max(0, -d / b)); return Math.sqrt(1 - (1 - s) * (1 - s)); };
+  const height = (d, x, y) => depth * round(d, bevel) + (backing ? raise * round(logo(x, y), 0.03) : 0);
+  const pos = [], ao = [], idx = [], part = [];
+  const remap = new Map();
+  const vert = (k, side) => {
+    const key = k * 2 + (side > 0 ? 0 : 1);
+    if (remap.has(key)) return remap.get(key);
+    const [x, y, d] = P[k];
+    const id = pos.length / 3;
+    const h = side > 0 ? height(d, x, y) : depth * round(d, bevel);
+    pos.push(x * reach, y * reach, side * h * reach);
+    const inLogo = backing && side > 0 && logo(x, y) < 0.004;
+    part.push(inLogo ? 1 : 0);
+    ao.push((0.8 + 0.2 * Math.min(1, -d / bevel)) * (backing && !inLogo && side > 0 ? 0.85 + 0.15 * Math.min(1, logo(x, y) / 0.04) : 1));
+    remap.set(key, id);
+    return id;
+  };
+  for (const [a, b, c, d] of keep) {
+    // Split along the shorter diagonal-ish: use the diagonal whose ends are deeper inside.
+    const diagAC = P[a][2] + P[c][2] < P[b][2] + P[d][2];
+    for (const side of [1, -1]) {
+      const A = vert(a, side), B = vert(b, side), C = vert(c, side), D = vert(d, side);
+      const tris = diagAC ? [[A, B, C], [A, C, D]] : [[A, B, D], [B, C, D]];
+      for (const t of tris) side > 0 ? idx.push(t[0], t[1], t[2]) : idx.push(t[0], t[2], t[1]);
+    }
+  }
+  return finishMesh(pos, part, ao, idx);
+}
+
+function finishMesh(pos, part, ao, idx) {
+  const nVerts = pos.length / 3;
+  const nrm = new Float32Array(nVerts * 3);
+  for (let i = 0; i < idx.length; i += 3) {
+    const [a, b, c] = [idx[i], idx[i + 1], idx[i + 2]];
+    const e1 = [pos[b * 3] - pos[a * 3], pos[b * 3 + 1] - pos[a * 3 + 1], pos[b * 3 + 2] - pos[a * 3 + 2]];
+    const e2 = [pos[c * 3] - pos[a * 3], pos[c * 3 + 1] - pos[a * 3 + 1], pos[c * 3 + 2] - pos[a * 3 + 2]];
+    const nn = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+    for (const k of [a, b, c]) { nrm[k * 3] += nn[0]; nrm[k * 3 + 1] += nn[1]; nrm[k * 3 + 2] += nn[2]; }
+  }
+  const data = new Float32Array(nVerts * 8);
+  for (let i = 0; i < nVerts; i++) {
+    const nx = nrm[i * 3], ny = nrm[i * 3 + 1], nz = nrm[i * 3 + 2];
+    const l = Math.hypot(nx, ny, nz) || 1;
+    data.set([pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2], nx / l, ny / l, nz / l, part[i], ao[i]], i * 8);
+  }
+  return { vertices: data, indices: new Uint32Array(idx) };
+}
+
+function buildOutlineMesh(shape, { segU = 72, segV = 16 } = {}) {
   const { outline, thickness = 0.35, cup = 0, bead = 0, exponent = 0.4, reach = 1.18, rot = 0, ridge = 0 } = shape;
 
   // Normalise the outline so its max radius == reach.
@@ -200,6 +314,25 @@ function smooth(a, b, x) {
 
 /** Draw a flat silhouette of a shape into a 2D canvas context (used for UI chips). */
 export function drawShapeIcon(ctx, shape, cx, cy, size, fill, centre) {
+  if (shape.sdf) {
+    const f = sdfSampler(shape.sdf);
+    const img = ctx.getImageData(cx - size, cy - size, size * 2, size * 2);
+    const rgb = [1, 3, 5].map((o) => parseInt(fill.slice(o, o + 2), 16));
+    for (let y = 0; y < size * 2; y++)
+      for (let x = 0; x < size * 2; x++) {
+        const px = (x + 0.5) / size - 1, py = 1 - (y + 0.5) / size;
+        const d = f(px, py);
+        const a = Math.min(1, Math.max(0, 0.5 - d * size));
+        const o = (y * size * 2 + x) * 4;
+        if (shape.backing) {
+          const disc = Math.min(1, Math.max(0, 0.5 - (Math.hypot(px, py) - 1) * size));
+          const c2 = [1, 3, 5].map((k) => parseInt(centre.slice(k, k + 2), 16));
+          img.data.set([...rgb.map((v, k) => Math.round(v + (c2[k] - v) * a)), Math.round(disc * 255)], o);
+        } else img.data.set([...rgb, Math.round(a * 255)], o);
+      }
+    ctx.putImageData(img, cx - size, cy - size);
+    return;
+  }
   const { outline, rot = 0, bead = 0 } = shape;
   let maxR = 0;
   for (let i = 0; i < 360; i++) maxR = Math.max(maxR, outline((i / 360) * TAU));
