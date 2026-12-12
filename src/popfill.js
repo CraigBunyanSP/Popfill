@@ -15,6 +15,7 @@
 import { SIM_WGSL, RENDER_WGSL, AO_WGSL, MAX_PER_CELL } from './shaders.js';
 import { studioHdri, createEnvTexture, parseHdr, fitWidth } from './environment.js';
 import { SHAPES, buildShapeMesh, shapeIndex } from './shapes.js';
+import { LOGO_SDF } from './logo-sdf.js';
 import { PALETTES, hexToRgba8, hexToLinear, weightedPicker } from './palette.js';
 import { perspective, lookAt, mul, invert, randomUnit, randomQuat } from './math.js';
 
@@ -86,7 +87,7 @@ export class PopFill {
     this.lists = SHAPES.map(() => ({ ids: new Uint32Array(capacity), n: 0, dirty: false }));
     this.recent = [];            // recently spawned slots (bloom parents)
 
-    this.setShapes(shapes ?? ['roundel']);
+    this.setShapes(shapes ?? ['split', 'roundel']);
     this.setPalette(palette);
     this.uprightMask = SHAPES.reduce((m, sh, i) => (sh.upright ? m | (1 << i) : m), 0);
     this._initGpu();
@@ -224,14 +225,14 @@ export class PopFill {
   }
 
   /** Spawn one particle. Returns its slot id, or -1 when full. */
-  spawn({ pos, vel = [0, 0, 0], shapes = null, size = 1, parent = -1, shape = null, coat = null }) {
+  spawn({ pos, vel = [0, 0, 0], shapes = null, size = 1, parent = -1, shape = null, coat = null, orient = null, spin = null }) {
     if (!this.free.length) return -1;
     const id = this.free.pop();
     const pool = shapes ? shapes.map((s) => (typeof s === 'number' ? s : shapeIndex(s))).filter((i) => i >= 0) : this.activeShapes;
     const si = shape != null ? (typeof shape === 'number' ? shape : shapeIndex(shape)) : pool[(Math.random() * pool.length) | 0];
     const radius = this.params.size * size * (1 + (Math.random() * 2 - 1) * this.params.sizeJitter);
-    const q = randomQuat();
-    const spin = randomUnit().map((d) => d * (2 + Math.random() * 6));
+    const q = orient ?? randomQuat();
+    spin = spin ?? randomUnit().map((d) => d * (2 + Math.random() * 6));
     const isBead = SHAPES[si].bead === 0 && SHAPES[si].id === 'bead';
 
     const buf = new ArrayBuffer(BYTES);
@@ -356,9 +357,27 @@ export class PopFill {
         { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 6, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
       ],
     });
     this.renderLayout = renderLayout;
+    // Logo distance field as a texture, for the per-pixel colour split.
+    {
+      const { size, extent, range, data } = LOGO_SDF;
+      const bin = atob(data);
+      const px = new Uint8Array(size * size);
+      // Baked rows run bottom-to-top (+y up); flip so texture v grows downward.
+      for (let j = 0; j < size; j++) for (let i = 0; i < size; i++) px[(size - 1 - j) * size + i] = bin.charCodeAt(j * size + i);
+      const padded = new Uint8Array(Math.ceil(size / 256) * 256 * size);
+      const bpr = Math.ceil(size / 256) * 256;
+      for (let j = 0; j < size; j++) padded.set(px.subarray(j * size, (j + 1) * size), j * bpr);
+      this.logoTex = d.createTexture({ size: [size, size], format: 'r8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+      d.queue.writeTexture({ texture: this.logoTex }, padded, { bytesPerRow: bpr }, [size, size]);
+      this.logoInfo = d.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      const reach = SHAPES.find((sh) => sh.twoTone)?.reach ?? 1.05;
+      d.queue.writeBuffer(this.logoInfo, 0, new Float32Array([extent, range, reach, 0]));
+    }
     this.envSampler = d.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'clamp-to-edge' });
     this.setEnvironment(studioHdri());
     const rmod = d.createShaderModule({ code: RENDER_WGSL, label: 'render' });
@@ -432,6 +451,8 @@ export class PopFill {
         { binding: 2, resource: { buffer: this.ids } },
         { binding: 3, resource: this.envTex.createView() },
         { binding: 4, resource: this.envSampler },
+        { binding: 5, resource: this.logoTex.createView() },
+        { binding: 6, resource: { buffer: this.logoInfo } },
       ],
     });
   }

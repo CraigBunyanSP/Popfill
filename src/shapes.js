@@ -87,10 +87,13 @@ function heartPoints(n = 160) {
 // ---------- registry ----------
 
 export const SHAPES = [
-  // Extruded Seymourpowell roundel, built from a baked distance field (see scripts/bake-logo.py).
-  { id: 'roundel', label: 'SP', sdf: LOGO_SDF, depth: 0.2, bevel: 0.075, reach: 1.05, upright: true },
-  // Same logo embossed on a solid disc, two-tone (body = petal colour, logo = centre colour).
-  { id: 'badge', label: 'SP badge', sdf: LOGO_SDF, backing: true, depth: 0.16, raise: 0.08, bevel: 0.06, reach: 1.05, upright: true },
+  // Seymourpowell roundel on a filled disc, built from a baked distance field (see scripts/bake-logo.py).
+  // Embossed: ring and letters raised out of the disc, one colour.
+  { id: 'roundel', label: 'SP emboss', sdf: LOGO_SDF, backing: true, depth: 0.24, raise: 0.1, bevel: 0.08, reach: 1.05, upright: true },
+  // Colour split: flat face, ring and letters in the second (centre) colour.
+  { id: 'split', label: 'SP split', sdf: LOGO_SDF, backing: true, depth: 0.24, raise: 0, twoTone: true, bevel: 0.08, reach: 1.05, upright: true },
+  // The bare logo extruded with its holes open.
+  { id: 'open', label: 'SP open', sdf: LOGO_SDF, depth: 0.2, bevel: 0.075, reach: 1.05, upright: true },
   { id: 'daisy', label: 'Daisy', outline: petals(5, { c: 0.56, a: 0.44 }), thickness: 0.46, cup: 0.1, bead: 0.31, ridge: 0.14 },
   { id: 'blossom', label: 'Blossom', outline: petals(6, { c: 0.6, a: 0.36, core: 0.4 }), thickness: 0.4, cup: 0.16, bead: 0.28, ridge: 0.12 },
   { id: 'clover', label: 'Clover', outline: petals(4, { c: 0.5, a: 0.5 }), thickness: 0.48, cup: 0.08, bead: 0.31, ridge: 0.16 },
@@ -140,8 +143,8 @@ export function sdfSampler({ size, extent, range, data }) {
  * meeting at the outline. Grid vertices just outside the shape are snapped onto
  * the zero contour, so the silhouette is smooth even on a coarse grid.
  */
-function buildSdfMesh(shape, { grid = shape.backing ? 96 : 76 } = {}) {
-  const { sdf, depth = 0.15, bevel = 0.07, reach = 1.12, backing = false, raise = 0.08 } = shape;
+function buildSdfMesh(shape, { grid = shape.backing ? (shape.twoTone ? 48 : 96) : 76 } = {}) {
+  const { sdf, depth = 0.15, bevel = 0.07, reach = 1.12, backing = false, raise = 0.08, twoTone = false } = shape;
   const logo = sdfSampler(sdf);
   // Silhouette field: the logo itself, or a disc behind it for the badge variant.
   const f = backing ? (x, y) => Math.hypot(x, y) - 1 : logo;
@@ -185,9 +188,9 @@ function buildSdfMesh(shape, { grid = shape.backing ? 96 : 76 } = {}) {
     const id = pos.length / 3;
     const h = side > 0 ? height(d, x, y) : depth * round(d, bevel);
     pos.push(x * reach, y * reach, side * h * reach);
-    const inLogo = backing && side > 0 && logo(x, y) < 0.004;
-    part.push(inLogo ? 1 : 0);
-    ao.push((0.8 + 0.2 * Math.min(1, -d / bevel)) * (backing && !inLogo && side > 0 ? 0.85 + 0.15 * Math.min(1, logo(x, y) / 0.04) : 1));
+    // part 2 = the fragment shader splits colour along the logo outline (front face only).
+    part.push(twoTone && side > 0 ? 2 : 0);
+    ao.push((0.8 + 0.2 * Math.min(1, -d / bevel)) * (backing && raise > 0 && side > 0 && logo(x, y) > 0 ? 0.82 + 0.18 * Math.min(1, logo(x, y) / 0.04) : 1));
     remap.set(key, id);
     return id;
   };
@@ -327,7 +330,7 @@ export function drawShapeIcon(ctx, shape, cx, cy, size, fill, centre) {
         if (shape.backing) {
           const disc = Math.min(1, Math.max(0, 0.5 - (Math.hypot(px, py) - 1) * size));
           const c2 = [1, 3, 5].map((k) => parseInt(centre.slice(k, k + 2), 16));
-          img.data.set([...rgb.map((v, k) => Math.round(v + (c2[k] - v) * a)), Math.round(disc * 255)], o);
+          img.data.set([...rgb.map((v, k) => Math.round(v + (c2[k] - v) * a * (shape.twoTone ? 1 : 0.35))), Math.round(disc * 255)], o);
         } else img.data.set([...rgb, Math.round(a * 255)], o);
       }
     ctx.putImageData(img, cx - size, cy - size);

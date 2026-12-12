@@ -268,6 +268,8 @@ struct Frame {
 @group(0) @binding(2) var<storage, read> ids: array<u32>;
 @group(0) @binding(3) var envTex: texture_2d<f32>;
 @group(0) @binding(4) var envSamp: sampler;
+@group(0) @binding(5) var logoTex: texture_2d<f32>;
+@group(0) @binding(6) var<uniform> logoInfo: vec4f; // extent, range, reach, -
 
 const PI = 3.14159265;
 
@@ -286,6 +288,9 @@ struct VOut {
   @location(2) col: vec3f,
   @location(3) ao: f32,
   @location(4) @interpolate(flat) coat: f32,
+  @location(5) logoUv: vec2f,                     // local xy mapped to the logo SDF texture
+  @location(6) @interpolate(flat) centreCol: vec3f,
+  @location(7) @interpolate(flat) split: f32,     // 1 = colour split from the logo SDF
 };
 
 fn toLinear(c: vec3f) -> vec3f { return pow(c, vec3f(2.2)); }
@@ -304,7 +309,12 @@ fn vsMain(@location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) attr: v
   let centre = toLinear(unpack4x8unorm(p.col.y).rgb);
   // Tiny per-instance tint jitter so repeated colours don't look flat.
   let j = (f32(hash(p.col.w) & 255u) / 255.0 - 0.5) * 0.06;
-  o.col = max(mix(petal, centre, attr.x) * (1.0 + j), vec3f(0.0));
+  let part = select(min(attr.x, 1.0), 0.0, attr.x > 1.5);
+  o.col = max(mix(petal, centre, part) * (1.0 + j), vec3f(0.0));
+  o.centreCol = max(centre * (1.0 + j), vec3f(0.0));
+  o.split = select(0.0, 1.0, attr.x > 1.5);
+  let lp = pos.xy / logoInfo.z;
+  o.logoUv = vec2f(lp.x / logoInfo.x * 0.5 + 0.5, 0.5 - lp.y / logoInfo.x * 0.5);
   // Occlusion: baked mesh AO, local crowding, and depth behind the front layer.
   let crowd = clamp((p.ex.x - 3.0) / 9.0, 0.0, 1.0);
   // Only shapes buried in a pile get the deep-gap darkening; floating ones stay bright.
@@ -335,7 +345,12 @@ fn fsMain(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4f {
   let sss = smoothstep(-0.5, 0.1, ndl) * (1.0 - smoothstep(0.1, 0.7, ndl));
   let irr = envSample(N, F.env.w - 1.5);   // very blurred env = diffuse irradiance
 
-  let c = in.col;
+  // Crisp colour split: sample the logo distance field per pixel (antialiased with fwidth).
+  // Computed for every fragment because derivatives need uniform control flow.
+  let ld = (textureSampleLevel(logoTex, envSamp, in.logoUv, 0.0).r * 2.0 - 1.0) * logoInfo.y;
+  let lw = max(fwidth(ld), 1e-4);
+  var c = in.col;
+  if (in.split > 0.5) { c = mix(c, in.centreCol, 1.0 - smoothstep(-lw, lw, ld)); }
   var col = c * diff * 0.85 * vec3f(1.0, 0.98, 0.96)
           + c * irr * 0.32
           + sqrt(c) * c * sss * 0.3;

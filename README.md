@@ -79,9 +79,10 @@ or `input.bindPad(4, 'fill')`.
   by dropping it on the page, or with `system.loadHdri(file)`. The equirect image
   gets a mip chain so blurrier levels stand in for diffuse light.
 - `src/shapes.js`: procedural puffy shapes built from a 2D outline `r(theta)`, plus
-  extruded logos built from a baked distance field. The default shape is the extruded
-  Seymourpowell roundel (`roundel`), with a two-tone `badge` variant (logo embossed on a
-  disc). Logos settle upright so they stay readable. Add a shape by pushing an entry to
+  extruded logos built from a baked distance field. The default shapes are the
+  Seymourpowell roundel on a filled disc in two styles: `split` (flat face, ring and
+  letters in a second colour, drawn per pixel from the logo distance field) and `roundel`
+  (ring and letters embossed). `open` is the bare logo extruded with its holes open. Logos settle upright so they stay readable. Add a shape by pushing an entry to
   `SHAPES`. To swap the logo, run `python3 scripts/bake-logo.py <logo.png> src/logo-sdf.js`.
 - `src/palette.js`: weighted petal and centre palettes. "Blossom" is sampled from the
   reference clip.
