@@ -107,17 +107,40 @@ const sliders = [
   ['popDuration', 0.15, 1.2, 0.01],
   ['faceCamera', 0, 2, 0.05],
   ['cohesion', 0, 0.3, 0.01],
+  ['coat', 0, 1, 0.05, 'clear coat'],
+  ['envIntensity', 0, 3, 0.05, 'hdri light'],
+  ['envRotation', -180, 180, 1, 'hdri spin'],
+  ['occlusion', 0, 2, 0.05, 'occlusion'],
 ];
 const sliderBox = document.getElementById('sliders');
 const sliderEls = {};
-for (const [key, min, max, step] of sliders) {
+for (const [key, min, max, step, name] of sliders) {
   const row = document.createElement('label');
-  row.innerHTML = `<span>${key.replace(/([A-Z])/g, ' $1').toLowerCase()}</span><input type="range" min="${min}" max="${max}" step="${step}"><output></output>`;
+  row.innerHTML = `<span>${name ?? key.replace(/([A-Z])/g, ' $1').toLowerCase()}</span><input type="range" min="${min}" max="${max}" step="${step}"><output></output>`;
   const inp = row.querySelector('input'), out = row.querySelector('output');
   inp.oninput = () => input.trigger('set', { [key]: Number(inp.value) }, 'ui');
   sliderEls[key] = { inp, out };
   sliderBox.append(row);
 }
+
+// HDRI: load a Radiance .hdr from a file picker or by dropping it on the page.
+const hdrInput = document.getElementById('hdr-file');
+const hdrName = document.getElementById('hdr-name');
+async function useHdr(file) {
+  if (!file) return;
+  hdrName.textContent = 'Loading…';
+  try {
+    await pf.loadHdri(file);
+    hdrName.textContent = file.name;
+  } catch (err) {
+    hdrName.textContent = `Couldn't read that file (${err.message})`;
+  }
+}
+hdrInput.onchange = () => useHdr(hdrInput.files[0]);
+document.getElementById('hdr-studio').onclick = () => { pf.resetHdri(); hdrName.textContent = 'Built-in studio'; };
+addEventListener('dragover', (e) => e.preventDefault());
+addEventListener('drop', (e) => { e.preventDefault(); useHdr([...e.dataTransfer.files].find((f) => /\.hdr$/i.test(f.name))); });
+input.define('loadHdri', ({ file }) => useHdr(file));
 
 const stats = document.getElementById('stats');
 function syncUi() {
@@ -126,7 +149,7 @@ function syncUi() {
   pal.value = pf.paletteId;
   for (const [key, { inp, out }] of Object.entries(sliderEls)) {
     inp.value = pf.params[key];
-    out.textContent = Number(pf.params[key]).toFixed(2);
+    out.textContent = Number(pf.params[key]).toFixed(key === 'envRotation' ? 0 : 2);
   }
 }
 pf.onChange(syncUi);

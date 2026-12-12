@@ -10,12 +10,13 @@
 //   fill({ count, duration, shapes })           rain shapes in until the box is packed
 //   shake(strength)                             kick everything upward
 //   clear()                                     pop everything out
-//   setShapes(ids) / setPalette(id) / set(params)
+//   setShapes(ids) / setPalette(id) / set(params) / loadHdri(file)
 
-import { SIM_WGSL, RENDER_WGSL, MAX_PER_CELL } from './shaders.js';
+import { SIM_WGSL, RENDER_WGSL, AO_WGSL, MAX_PER_CELL } from './shaders.js';
+import { studioHdri, createEnvTexture, parseHdr, fitWidth } from './environment.js';
 import { SHAPES, buildShapeMesh, shapeIndex } from './shapes.js';
 import { PALETTES, hexToRgba8, hexToLinear, weightedPicker } from './palette.js';
-import { perspective, lookAt, mul, randomUnit, randomQuat } from './math.js';
+import { perspective, lookAt, mul, invert, randomUnit, randomQuat } from './math.js';
 
 const WORDS = 24; // 6 x vec4 per particle
 const BYTES = WORDS * 4;
@@ -34,7 +35,12 @@ export const DEFAULT_PARAMS = {
   maxSpeed: 40,
   substeps: 3,
   iterations: 4,
-  aoStrength: 1.0,
+  aoStrength: 1.0,     // baked + per-instance occlusion
+  occlusion: 1.0,      // screen-space occlusion layer strength (0 = off)
+  occlusionRadius: 0.55,
+  coat: 0.4,           // share of shapes with a clear coat (0..1)
+  envIntensity: 1.0,   // HDRI brightness
+  envRotation: 0,      // HDRI rotation around the vertical axis, degrees
 };
 
 export class PopFill {
@@ -139,7 +145,7 @@ export class PopFill {
   // ---------------- spawning API ----------------
 
   /** Pop `count` shapes out of a point. `at` = [x,y,z] in world units (defaults to a random spot). */
-  burst({ at = null, count = 24, shapes = null, speed = 6, size = 1, spread = 0.8, stagger = 0.25 } = {}) {
+  burst({ at = null, count = 24, shapes = null, speed = 6, size = 1, spread = 0.8, stagger = 0.25, coat = null } = {}) {
     const p = at ?? this.randomPoint(0.6);
     for (let k = 0; k < count; k++) {
       this.after((k / count) * stagger, () => {
@@ -148,7 +154,7 @@ export class PopFill {
         this.spawn({
           pos: [p[0] + off[0], p[1] + off[1], p[2] + off[2]],
           vel: dir.map((d) => d * speed * (0.5 + Math.random())),
-          shapes, size,
+          shapes, size, coat,
         });
       });
     }
@@ -158,10 +164,10 @@ export class PopFill {
    * Chain growth: each new shape sprouts off a random recent one, so the cluster
    * grows organically (the opening of the reference clip).
    */
-  bloom({ at = null, count = 160, duration = 3.5, shapes = null, size = 1, speed = 2.5 } = {}) {
+  bloom({ at = null, count = 160, duration = 3.5, shapes = null, size = 1, speed = 2.5, coat = null } = {}) {
     const p = at ?? [0, this.box[1] * 0.35, 0];
     const family = [];
-    const seed = this.spawn({ pos: p, vel: [0, 0, 0], shapes, size });
+    const seed = this.spawn({ pos: p, vel: [0, 0, 0], shapes, size, coat });
     if (seed < 0) return;
     family.push(seed);
     for (let k = 1; k < count; k++) {
@@ -174,7 +180,7 @@ export class PopFill {
         const dir = randomUnit();
         const r = this.slotRadius[parent] * 1.6;
         const id = this.spawn({
-          pos: dir.map((d) => d * r), vel: dir.map((d) => d * speed), parent, shapes, size,
+          pos: dir.map((d) => d * r), vel: dir.map((d) => d * speed), parent, shapes, size, coat,
         });
         if (id >= 0) family.push(id);
       });
@@ -182,7 +188,7 @@ export class PopFill {
   }
 
   /** Rain shapes in from the top until `count` more have been added. */
-  fill({ count = null, duration = 4, shapes = null, size = 1 } = {}) {
+  fill({ count = null, duration = 4, shapes = null, size = 1, coat = null } = {}) {
     const n = Math.max(0, Math.min(count ?? this.fillTarget() - this.aliveCount, this.free.length));
     const [hx, hy, hz] = this.box;
     for (let k = 0; k < n; k++) {
@@ -191,7 +197,7 @@ export class PopFill {
         this.spawn({
           pos: [(Math.random() * 2 - 1) * (hx - r), hy - r * 1.5 - Math.random() * 1.5, (Math.random() * 2 - 1) * (hz - r)],
           vel: [(Math.random() - 0.5) * 2, -4 - Math.random() * 3, (Math.random() - 0.5) * 2],
-          shapes, size,
+          shapes, size, coat,
         });
       });
     }
@@ -217,7 +223,7 @@ export class PopFill {
   }
 
   /** Spawn one particle. Returns its slot id, or -1 when full. */
-  spawn({ pos, vel = [0, 0, 0], shapes = null, size = 1, parent = -1, shape = null }) {
+  spawn({ pos, vel = [0, 0, 0], shapes = null, size = 1, parent = -1, shape = null, coat = null }) {
     if (!this.free.length) return -1;
     const id = this.free.pop();
     const pool = shapes ? shapes.map((s) => (typeof s === 'number' ? s : shapeIndex(s))).filter((i) => i >= 0) : this.activeShapes;
@@ -234,7 +240,8 @@ export class PopFill {
     f.set(q, 8);
     f.set([spin[0], spin[1], spin[2], -1], 12);
     const petal = this.pickPetal();
-    u.set([hexToRgba8(petal), hexToRgba8(isBead ? petal : this.pickCentre()), si, (Math.random() * 0xffffffff) >>> 0], 16);
+    const flags = coat === true ? 1 : coat === false ? 2 : 0; // force clear coat on/off, else the shared `coat` ratio
+    u.set([hexToRgba8(petal), hexToRgba8(isBead ? petal : this.pickCentre()), si | (flags << 8), (Math.random() * 0xffffffff) >>> 0], 16);
     f.set([0, 0, 0, parent], 20);
     this.device.queue.writeBuffer(this.particles, id * BYTES, buf);
 
@@ -299,7 +306,7 @@ export class PopFill {
     this.predB = d.createBuffer({ size: cap * 16, usage: GPUBufferUsage.STORAGE });
     this.simUniform = d.createBuffer({ size: 112, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.ids = d.createBuffer({ size: SHAPES.length * cap * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    this.frameUniform = d.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.frameUniform = d.createBuffer({ size: 160, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 
     // --- compute ---
     const S = GPUShaderStage.COMPUTE;
@@ -346,8 +353,13 @@ export class PopFill {
         { binding: 0, visibility: R, buffer: { type: 'uniform' } },
         { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
         { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
       ],
     });
+    this.renderLayout = renderLayout;
+    this.envSampler = d.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'clamp-to-edge' });
+    this.setEnvironment(studioHdri());
     const rmod = d.createShaderModule({ code: RENDER_WGSL, label: 'render' });
     const rLayout = d.createPipelineLayout({ bindGroupLayouts: [renderLayout] });
     this.sampleCount = 4;
@@ -377,15 +389,71 @@ export class PopFill {
       depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
       multisample: ms,
     });
-    this.renderBind = d.createBindGroup({
-      layout: renderLayout,
+    this._makeRenderBind();
+
+    // --- screen-space occlusion layer ---
+    const F = GPUShaderStage.FRAGMENT;
+    this.aoLayout = d.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: F, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: F, texture: { sampleType: 'depth', multisampled: true } },
+        { binding: 2, visibility: F, texture: { sampleType: 'float' } },
+        { binding: 3, visibility: F, sampler: { type: 'filtering' } },
+      ],
+    });
+    const amod = d.createShaderModule({ code: AO_WGSL, label: 'ao' });
+    const aLayout = d.createPipelineLayout({ bindGroupLayouts: [this.aoLayout] });
+    this.aoUniform = d.createBuffer({ size: 160, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.aoSampler = d.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+    this.aoDummy = d.createTexture({ size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING });
+    this.aoPipe = d.createRenderPipeline({
+      layout: aLayout,
+      vertex: { module: amod, entryPoint: 'vsFull' },
+      fragment: { module: amod, entryPoint: 'fsAo', targets: [{ format: 'rgba8unorm' }] },
+    });
+    this.compositePipe = d.createRenderPipeline({
+      layout: aLayout,
+      vertex: { module: amod, entryPoint: 'vsFull' },
+      fragment: {
+        module: amod, entryPoint: 'fsComposite',
+        targets: [{ format: this.format, blend: { color: { srcFactor: 'zero', dstFactor: 'src', operation: 'add' }, alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' } } }],
+      },
+    });
+  }
+
+  _makeRenderBind() {
+    if (!this.renderLayout || !this.particles) return;
+    this.renderBind = this.device.createBindGroup({
+      layout: this.renderLayout,
       entries: [
         { binding: 0, resource: { buffer: this.frameUniform } },
         { binding: 1, resource: { buffer: this.particles } },
         { binding: 2, resource: { buffer: this.ids } },
+        { binding: 3, resource: this.envTex.createView() },
+        { binding: 4, resource: this.envSampler },
       ],
     });
   }
+
+  /** Light the scene with an equirect image { width, height, data: Float32Array RGBA (linear HDR) }. */
+  setEnvironment(img) {
+    const old = this.envTex;
+    const { texture, maxLod } = createEnvTexture(this.device, fitWidth(img, 1024));
+    this.envTex = texture;
+    this.envMaxLod = maxLod;
+    this._makeRenderBind();
+    old?.destroy();
+  }
+
+  /** Load a Radiance .hdr (File, Blob or ArrayBuffer) as the lighting environment. */
+  async loadHdri(file) {
+    const buf = file instanceof ArrayBuffer ? file : await file.arrayBuffer();
+    this.setEnvironment(parseHdr(buf));
+    this._emit();
+  }
+
+  /** Back to the built-in procedural studio HDRI. */
+  resetHdri() { this.setEnvironment(studioHdri()); this._emit(); }
 
   _makeSimBindGroups() {
     const mk = (pin, pout) => this.device.createBindGroup({
@@ -414,7 +482,22 @@ export class PopFill {
     this.msaa?.destroy();
     this.depth?.destroy();
     this.msaa = this.device.createTexture({ size: [w, h], format: this.format, sampleCount: this.sampleCount, usage: GPUTextureUsage.RENDER_ATTACHMENT });
-    this.depth = this.device.createTexture({ size: [w, h], format: 'depth24plus', sampleCount: this.sampleCount, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    this.depth = this.device.createTexture({ size: [w, h], format: 'depth24plus', sampleCount: this.sampleCount, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+    // Occlusion layer renders at half resolution (cheap enough for phones).
+    this.aoTex?.destroy();
+    this.aoSize = [Math.max(1, w >> 1), Math.max(1, h >> 1)];
+    this.aoTex = this.device.createTexture({ size: this.aoSize, format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+    const aoBind = (tex) => this.device.createBindGroup({
+      layout: this.aoLayout,
+      entries: [
+        { binding: 0, resource: { buffer: this.aoUniform } },
+        { binding: 1, resource: this.depth.createView() },
+        { binding: 2, resource: tex.createView() },
+        { binding: 3, resource: this.aoSampler },
+      ],
+    });
+    this.aoBindGen = aoBind(this.aoDummy);     // AO pass: aoTex is the target, so bind a dummy
+    this.aoBindComp = aoBind(this.aoTex);      // composite pass
     if (this.offscreen) {
       this.offTex?.destroy();
       this.offTex = this.device.createTexture({ size: [w, h], format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
@@ -508,15 +591,16 @@ export class PopFill {
 
   _render(enc) {
     const eye = [0, 0, this.camDist];
-    const proj = perspective(this.fov, this.aspect, 0.1, this.camDist * 3);
+    const proj = perspective(this.fov, this.aspect, Math.max(0.5, this.camDist - 20), this.camDist + 20);
     const view = lookAt(eye, [0, 0, 0], [0, 1, 0]);
-    const fu = new Float32Array(36);
+    const fu = new Float32Array(40);
     fu.set(mul(proj, view), 0);
     fu.set([...eye, this.time], 16);
     const L = [-0.45, 0.75, 0.65];
     fu.set([...L, this.params.aoStrength], 20);
     fu.set([...this.bg[0], this.box[2]], 24);
     fu.set([...this.bg[1], this.params.size * 1.3], 28);
+    fu.set([this.params.envIntensity, (this.params.envRotation * Math.PI) / 180, this.params.coat, this.envMaxLod], 32);
     this.device.queue.writeBuffer(this.frameUniform, 0, fu);
 
     const target = this.offscreen ? this.offTex : this.ctx.getCurrentTexture();
@@ -526,7 +610,7 @@ export class PopFill {
         resolveTarget: target.createView(),
         loadOp: 'clear', storeOp: 'discard', clearValue: { r: 0.95, g: 0.93, b: 0.95, a: 1 },
       }],
-      depthStencilAttachment: { view: this.depth.createView(), depthLoadOp: 'clear', depthClearValue: 1, depthStoreOp: 'discard' },
+      depthStencilAttachment: { view: this.depth.createView(), depthLoadOp: 'clear', depthClearValue: 1, depthStoreOp: 'store' },
     });
     pass.setBindGroup(0, this.renderBind);
     pass.setPipeline(this.bgPipe);
@@ -540,6 +624,26 @@ export class PopFill {
       pass.drawIndexed(dr.indexCount, l.n, dr.firstIndex, dr.baseVertex, si * this.capacity);
     });
     pass.end();
+
+    // Occlusion layer: half-res SSAO from the scene depth, then multiplied onto the frame.
+    if (this.params.occlusion > 0) {
+      const au = new Float32Array(40);
+      au.set(proj, 0);
+      au.set(invert(proj), 16);
+      au.set([this.width, this.height, this.aoSize[0], this.aoSize[1]], 32);
+      au.set([this.params.occlusionRadius, this.params.occlusion, 0.06, 0], 36);
+      this.device.queue.writeBuffer(this.aoUniform, 0, au);
+      const ap = enc.beginRenderPass({ colorAttachments: [{ view: this.aoTex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 1, g: 1, b: 1, a: 1 } }] });
+      ap.setPipeline(this.aoPipe);
+      ap.setBindGroup(0, this.aoBindGen);
+      ap.draw(3);
+      ap.end();
+      const cp = enc.beginRenderPass({ colorAttachments: [{ view: target.createView(), loadOp: 'load', storeOp: 'store' }] });
+      cp.setPipeline(this.compositePipe);
+      cp.setBindGroup(0, this.aoBindComp);
+      cp.draw(3);
+      cp.end();
+    }
     const cap = this._capture;
     let readback = null;
     if (cap) {

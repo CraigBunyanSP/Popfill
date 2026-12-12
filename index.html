@@ -30,6 +30,10 @@
     #sliders input { width: 100%; accent-color: var(--accent); }
     #sliders output { text-align: right; font-variant-numeric: tabular-nums; opacity: .6; font-size: 11px; }
     select { width: 100%; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line); background: #fff; color: inherit; font: inherit; }
+    .hdr { display: grid; grid-template-columns: 1fr auto; gap: 6px; margin-top: 8px; }
+    .hdr button, .filebtn { padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line); background: #fff; color: inherit; font: inherit; cursor: pointer; text-align: center; }
+    .filebtn input { display: none; }
+    .hint { margin: 4px 0 6px; font-size: 11px; opacity: .55; }
     .foot { margin-top: 12px; opacity: .5; font-size: 11px; display: flex; justify-content: space-between; }
     #toggle-ui { position: fixed; top: 14px; right: 14px; width: 34px; height: 34px; border-radius: 50%; border: 1px solid var(--line); background: var(--panel); color: inherit; cursor: pointer; font-size: 16px; }
     #fallback:not([hidden]) { position: fixed; inset: 0; display: grid; place-items: center; text-align: center; padding: 24px; }
@@ -57,6 +61,11 @@
 
     <h2>Look</h2>
     <select id="palette"></select>
+    <div class="hdr">
+      <label class="filebtn">Load HDRI (.hdr)<input id="hdr-file" type="file" accept=".hdr"></label>
+      <button id="hdr-studio">Studio</button>
+    </div>
+    <p id="hdr-name" class="hint">Built-in studio · or drop a .hdr on the page</p>
     <div id="sliders"></div>
 
     <div class="foot"><span id="stats">…</span><span>H hides panel</span></div>

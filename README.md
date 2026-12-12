@@ -70,6 +70,14 @@ or `input.bindPad(4, 'fill')`.
   - Rendering: wrap-diffuse "clay" shading with a warm terminator band, hemisphere
     fill, soft spec, fresnel toward the background, and AO from baked mesh AO,
     neighbour crowding and depth behind the front layer.
+  - Clear coat: a share of shapes (the `coat` slider, or `coat: true` on any spawn
+    action) get a glossy lacquer layer (F0 0.04) that reflects the HDRI, plus a sharp glint.
+  - Occlusion layer: half-resolution SSAO from the scene depth (12 samples), blurred and
+    multiplied over the frame, so shapes darken where they touch and pack together.
+- `src/environment.js`: HDRI lighting. A procedural studio HDRI (dome, key softbox,
+  strip lights) is built in; load your own Radiance `.hdr` with the panel button,
+  by dropping it on the page, or with `system.loadHdri(file)`. The equirect image
+  gets a mip chain so blurrier levels stand in for diffuse light.
 - `src/shapes.js`: procedural puffy shapes built from a 2D outline `r(theta)`.
   Add a shape by pushing an entry to `SHAPES` (petals, star, any star-shaped polygon).
 - `src/palette.js`: weighted petal and centre palettes. "Blossom" is sampled from the
