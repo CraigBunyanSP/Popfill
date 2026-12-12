@@ -1,0 +1,574 @@
+// PopFill: realtime WebGPU "pop and fill" particle system.
+//
+// The GPU owns the simulation (position-based dynamics with a uniform grid).
+// The CPU owns spawning: it writes new particles into free slots and keeps a
+// per-shape list of slot ids so each shape mesh is drawn with one instanced call.
+//
+// Public API (all safe to call from buttons, keys, gamepads, network bridges):
+//   burst({ at, count, shapes, speed, size })   pop a cluster at a point
+//   bloom({ at, count, duration, shapes })      chain-grow from a seed, like the reference
+//   fill({ count, duration, shapes })           rain shapes in until the box is packed
+//   shake(strength)                             kick everything upward
+//   clear()                                     pop everything out
+//   setShapes(ids) / setPalette(id) / set(params)
+
+import { SIM_WGSL, RENDER_WGSL, MAX_PER_CELL } from './shaders.js';
+import { SHAPES, buildShapeMesh, shapeIndex } from './shapes.js';
+import { PALETTES, hexToRgba8, hexToLinear, weightedPicker } from './palette.js';
+import { perspective, lookAt, mul, randomUnit, randomQuat } from './math.js';
+
+const WORDS = 24; // 6 x vec4 per particle
+const BYTES = WORDS * 4;
+
+export const DEFAULT_PARAMS = {
+  gravity: 14,         // units/s^2, downward
+  drag: 0.6,
+  friction: 0.06,
+  faceCamera: 1.0,     // 0..1, how strongly settled shapes turn to face the viewer
+  popDuration: 0.42,   // seconds for the scale spring
+  size: 0.4,           // base collision radius
+  sizeJitter: 0.35,    // +/- fraction
+  relaxation: 1.5,
+  cohesion: 0.06,
+  spinDamping: 0.12,
+  maxSpeed: 40,
+  substeps: 3,
+  iterations: 4,
+  aoStrength: 1.0,
+};
+
+export class PopFill {
+  static async create(canvas, opts = {}) {
+    // Note: opts.offscreen skips canvas presentation (for headless testing).
+    if (!navigator.gpu) throw new Error('WebGPU is not available in this browser.');
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) throw new Error('No WebGPU adapter found.');
+    const device = await adapter.requestDevice();
+    const pf = new PopFill(canvas, device, opts);
+    return pf;
+  }
+
+  constructor(canvas, device, { capacity = 8000, palette = 'blossom', shapes = null, params = {}, offscreen = false } = {}) {
+    this.canvas = canvas;
+    this.device = device;
+    this.capacity = capacity;
+    this.params = { ...DEFAULT_PARAMS, ...params };
+    this.time = 0;
+    this.pending = [];          // scheduled spawns: { t, fn }
+    this.shakeImpulse = 0;
+    this.listeners = new Set();
+
+    // offscreen: render into an internal texture instead of presenting to the canvas
+    // (used by the headless test, where canvas presentation is unavailable).
+    this.offscreen = offscreen;
+    if (offscreen) {
+      this.format = 'rgba8unorm';
+    } else {
+      this.ctx = canvas.getContext('webgpu');
+      this.format = navigator.gpu.getPreferredCanvasFormat();
+      this.ctx.configure({ device, format: this.format, alphaMode: 'opaque', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+    }
+
+    // CPU bookkeeping.
+    this.free = [];
+    for (let i = capacity - 1; i >= 0; i--) this.free.push(i);
+    this.slotShape = new Int16Array(capacity).fill(-1);
+    this.slotPos = new Int32Array(capacity);     // index within its shape list
+    this.slotBorn = new Float32Array(capacity);
+    this.slotDying = new Float32Array(capacity).fill(-1);
+    this.slotRadius = new Float32Array(capacity);
+    this.lists = SHAPES.map(() => ({ ids: new Uint32Array(capacity), n: 0, dirty: false }));
+    this.recent = [];            // recently spawned slots (bloom parents)
+
+    this.setShapes(shapes ?? SHAPES.filter((s) => s.id !== 'bead').map((s) => s.id));
+    this.setPalette(palette);
+    this._initGpu();
+    this.resize();
+  }
+
+  // ---------------- configuration ----------------
+
+  get aliveCount() { return this.capacity - this.free.length; }
+
+  setShapes(ids) {
+    const valid = ids.map(shapeIndex).filter((i) => i >= 0);
+    this.activeShapes = valid.length ? valid : [0];
+    this._emit();
+  }
+
+  setPalette(id) {
+    this.paletteId = PALETTES[id] ? id : 'blossom';
+    const pal = PALETTES[this.paletteId];
+    this.pickPetal = weightedPicker(pal.petals);
+    this.pickCentre = weightedPicker(pal.centres);
+    this.bg = pal.background.map(hexToLinear);
+    this._emit();
+  }
+
+  set(params) {
+    Object.assign(this.params, params);
+    this._emit();
+  }
+
+  onChange(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
+  _emit() { for (const fn of this.listeners) fn(this); }
+
+  /** Inner box the particles fill, in world units. Height is fixed at 10; width follows the screen. */
+  setBox(halfX, halfY, halfZ, corner = 0.5) {
+    this.box = [halfX, halfY, halfZ, corner];
+    const cell = this.params.size * (1 + this.params.sizeJitter) * 1.15 * 2 * 1.15;
+    const margin = cell;
+    this.gridOrigin = [-halfX - margin, -halfY - margin, -halfZ - margin];
+    this.gridCell = cell;
+    this.gridDims = [
+      Math.ceil((2 * halfX + 2 * margin) / cell),
+      Math.ceil((2 * halfY + 2 * margin) / cell),
+      Math.ceil((2 * halfZ + 2 * margin) / cell),
+    ];
+    const cells = this.gridDims[0] * this.gridDims[1] * this.gridDims[2];
+    if (!this.cellCount || this.cellCount.size < cells * 4) {
+      this.cellCount?.destroy();
+      this.cellItems?.destroy();
+      this.cellCount = this.device.createBuffer({ size: cells * 4, usage: GPUBufferUsage.STORAGE });
+      this.cellItems = this.device.createBuffer({ size: cells * MAX_PER_CELL * 4, usage: GPUBufferUsage.STORAGE });
+      this._makeSimBindGroups();
+    }
+    this.cellTotal = cells;
+  }
+
+  // ---------------- spawning API ----------------
+
+  /** Pop `count` shapes out of a point. `at` = [x,y,z] in world units (defaults to a random spot). */
+  burst({ at = null, count = 24, shapes = null, speed = 6, size = 1, spread = 0.8, stagger = 0.25 } = {}) {
+    const p = at ?? this.randomPoint(0.6);
+    for (let k = 0; k < count; k++) {
+      this.after((k / count) * stagger, () => {
+        const dir = randomUnit();
+        const off = dir.map((d) => d * spread * Math.random());
+        this.spawn({
+          pos: [p[0] + off[0], p[1] + off[1], p[2] + off[2]],
+          vel: dir.map((d) => d * speed * (0.5 + Math.random())),
+          shapes, size,
+        });
+      });
+    }
+  }
+
+  /**
+   * Chain growth: each new shape sprouts off a random recent one, so the cluster
+   * grows organically (the opening of the reference clip).
+   */
+  bloom({ at = null, count = 160, duration = 3.5, shapes = null, size = 1, speed = 2.5 } = {}) {
+    const p = at ?? [0, this.box[1] * 0.35, 0];
+    const family = [];
+    const seed = this.spawn({ pos: p, vel: [0, 0, 0], shapes, size });
+    if (seed < 0) return;
+    family.push(seed);
+    for (let k = 1; k < count; k++) {
+      // Accelerating rate: few at first, then a flurry.
+      const t = duration * Math.pow(k / count, 0.55);
+      this.after(t, () => {
+        const ready = family.filter((s) => this.slotShape[s] >= 0 && this.slotDying[s] < 0 && this.time - this.slotBorn[s] > 0.05);
+        if (!ready.length) return;
+        const parent = ready[Math.max(0, ready.length - 1 - Math.floor(Math.random() * Math.min(ready.length, 24)))];
+        const dir = randomUnit();
+        const r = this.slotRadius[parent] * 1.6;
+        const id = this.spawn({
+          pos: dir.map((d) => d * r), vel: dir.map((d) => d * speed), parent, shapes, size,
+        });
+        if (id >= 0) family.push(id);
+      });
+    }
+  }
+
+  /** Rain shapes in from the top until `count` more have been added. */
+  fill({ count = null, duration = 4, shapes = null, size = 1 } = {}) {
+    const n = Math.max(0, Math.min(count ?? this.fillTarget() - this.aliveCount, this.free.length));
+    const [hx, hy, hz] = this.box;
+    for (let k = 0; k < n; k++) {
+      this.after(duration * (k / Math.max(1, n)), () => {
+        const r = this.params.size;
+        this.spawn({
+          pos: [(Math.random() * 2 - 1) * (hx - r), hy - r * 1.5 - Math.random() * 1.5, (Math.random() * 2 - 1) * (hz - r)],
+          vel: [(Math.random() - 0.5) * 2, -4 - Math.random() * 3, (Math.random() - 0.5) * 2],
+          shapes, size,
+        });
+      });
+    }
+  }
+
+  /** Estimate of how many particles pack the box. */
+  fillTarget() {
+    const [hx, hy, hz] = this.box;
+    const r = this.params.size;
+    const avgVol = (4 / 3) * Math.PI * r ** 3 * (1 + this.params.sizeJitter ** 2);
+    return Math.min(this.capacity, Math.floor((8 * hx * hy * hz * 0.62) / avgVol));
+  }
+
+  shake(strength = 0.6) { this.shakeImpulse = Math.max(this.shakeImpulse, strength); }
+
+  /** Pop every shape out (staggered for a nice ripple). Pending spawns are cancelled. */
+  clear({ stagger = 0.6 } = {}) {
+    this.pending.length = 0;
+    const alive = [];
+    for (let i = 0; i < this.capacity; i++) if (this.slotShape[i] >= 0 && this.slotDying[i] < 0) alive.push(i);
+    alive.sort(() => Math.random() - 0.5);
+    alive.forEach((id, k) => this.after((k / alive.length) * stagger, () => this.kill(id)));
+  }
+
+  /** Spawn one particle. Returns its slot id, or -1 when full. */
+  spawn({ pos, vel = [0, 0, 0], shapes = null, size = 1, parent = -1, shape = null }) {
+    if (!this.free.length) return -1;
+    const id = this.free.pop();
+    const pool = shapes ? shapes.map((s) => (typeof s === 'number' ? s : shapeIndex(s))).filter((i) => i >= 0) : this.activeShapes;
+    const si = shape != null ? (typeof shape === 'number' ? shape : shapeIndex(shape)) : pool[(Math.random() * pool.length) | 0];
+    const radius = this.params.size * size * (1 + (Math.random() * 2 - 1) * this.params.sizeJitter);
+    const q = randomQuat();
+    const spin = randomUnit().map((d) => d * (2 + Math.random() * 6));
+    const isBead = SHAPES[si].bead === 0 && SHAPES[si].id === 'bead';
+
+    const buf = new ArrayBuffer(BYTES);
+    const f = new Float32Array(buf), u = new Uint32Array(buf);
+    f.set([pos[0], pos[1], pos[2], radius], 0);
+    f.set([vel[0], vel[1], vel[2], 0], 4);
+    f.set(q, 8);
+    f.set([spin[0], spin[1], spin[2], -1], 12);
+    const petal = this.pickPetal();
+    u.set([hexToRgba8(petal), hexToRgba8(isBead ? petal : this.pickCentre()), si, (Math.random() * 0xffffffff) >>> 0], 16);
+    f.set([0, 0, 0, parent], 20);
+    this.device.queue.writeBuffer(this.particles, id * BYTES, buf);
+
+    const list = this.lists[si];
+    this.slotShape[id] = si;
+    this.slotPos[id] = list.n;
+    list.ids[list.n++] = id;
+    list.dirty = true;
+    this.slotBorn[id] = this.time;
+    this.slotDying[id] = -1;
+    this.slotRadius[id] = radius;
+    return id;
+  }
+
+  /** Start the pop-out animation for a slot; it is freed when the animation ends. */
+  kill(id) {
+    if (this.slotShape[id] < 0 || this.slotDying[id] >= 0) return;
+    this.slotDying[id] = this.time;
+    this.device.queue.writeBuffer(this.particles, id * BYTES + 60, new Float32Array([this.time - this.slotBorn[id]]));
+  }
+
+  randomPoint(frac = 0.8) {
+    const [hx, hy, hz] = this.box;
+    return [(Math.random() * 2 - 1) * hx * frac, (Math.random() * 2 - 1) * hy * frac, (Math.random() * 2 - 1) * hz * frac * 0.5];
+  }
+
+  /** Convert a canvas pixel to a point on the z=0 plane, clamped inside the box. */
+  screenToWorld(px, py) {
+    const rect = this.canvas.getBoundingClientRect();
+    const nx = ((px - rect.left) / rect.width) * 2 - 1;
+    const ny = 1 - ((py - rect.top) / rect.height) * 2;
+    const t = Math.tan(this.fov / 2);
+    const x = nx * t * this.aspect * this.camDist;
+    const y = ny * t * this.camDist;
+    const [hx, hy] = this.box;
+    return [Math.max(-hx + 0.5, Math.min(hx - 0.5, x)), Math.max(-hy + 0.5, Math.min(hy - 0.5, y)), 0];
+  }
+
+  after(delay, fn) { this.pending.push({ t: this.time + delay, fn }); }
+
+  _free(id) {
+    const si = this.slotShape[id];
+    const list = this.lists[si];
+    const pos = this.slotPos[id];
+    const last = list.ids[--list.n];
+    list.ids[pos] = last;
+    this.slotPos[last] = pos;
+    list.dirty = true;
+    this.slotShape[id] = -1;
+    this.slotDying[id] = -1;
+    this.device.queue.writeBuffer(this.particles, id * BYTES + 12, new Float32Array([0]));
+    this.free.push(id);
+  }
+
+  // ---------------- GPU setup ----------------
+
+  _initGpu() {
+    const d = this.device;
+    const cap = this.capacity;
+    this.particles = d.createBuffer({ size: cap * BYTES, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.predA = d.createBuffer({ size: cap * 16, usage: GPUBufferUsage.STORAGE });
+    this.predB = d.createBuffer({ size: cap * 16, usage: GPUBufferUsage.STORAGE });
+    this.simUniform = d.createBuffer({ size: 112, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.ids = d.createBuffer({ size: SHAPES.length * cap * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.frameUniform = d.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+
+    // --- compute ---
+    const S = GPUShaderStage.COMPUTE;
+    this.simLayout = d.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: S, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: S, buffer: { type: 'storage' } },
+        { binding: 2, visibility: S, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: S, buffer: { type: 'storage' } },
+        { binding: 4, visibility: S, buffer: { type: 'storage' } },
+        { binding: 5, visibility: S, buffer: { type: 'storage' } },
+      ],
+    });
+    const simModule = d.createShaderModule({ code: SIM_WGSL, label: 'sim' });
+    const layout = d.createPipelineLayout({ bindGroupLayouts: [this.simLayout] });
+    const mk = (entryPoint) => d.createComputePipeline({ layout, compute: { module: simModule, entryPoint } });
+    this.pipes = {
+      predict: mk('predict'), clearGrid: mk('clearGrid'), insert: mk('insert'), solve: mk('solve'), finalize: mk('finalize'),
+    };
+
+    // --- meshes ---
+    const meshes = SHAPES.map((s) => buildShapeMesh(s));
+    let vCount = 0, iCount = 0;
+    for (const m of meshes) { vCount += m.vertices.length / 8; iCount += m.indices.length; }
+    const verts = new Float32Array(vCount * 8), inds = new Uint32Array(iCount);
+    this.draws = [];
+    let vo = 0, io = 0;
+    for (const m of meshes) {
+      verts.set(m.vertices, vo * 8);
+      inds.set(m.indices, io);
+      this.draws.push({ firstIndex: io, indexCount: m.indices.length, baseVertex: vo });
+      vo += m.vertices.length / 8;
+      io += m.indices.length;
+    }
+    this.vbuf = d.createBuffer({ size: verts.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    this.ibuf = d.createBuffer({ size: inds.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+    d.queue.writeBuffer(this.vbuf, 0, verts);
+    d.queue.writeBuffer(this.ibuf, 0, inds);
+
+    // --- render ---
+    const R = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
+    const renderLayout = d.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: R, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+      ],
+    });
+    const rmod = d.createShaderModule({ code: RENDER_WGSL, label: 'render' });
+    const rLayout = d.createPipelineLayout({ bindGroupLayouts: [renderLayout] });
+    this.sampleCount = 4;
+    const ms = { count: this.sampleCount };
+    this.shapePipe = d.createRenderPipeline({
+      layout: rLayout,
+      vertex: {
+        module: rmod, entryPoint: 'vsMain',
+        buffers: [{
+          arrayStride: 32,
+          attributes: [
+            { shaderLocation: 0, offset: 0, format: 'float32x3' },
+            { shaderLocation: 1, offset: 12, format: 'float32x3' },
+            { shaderLocation: 2, offset: 24, format: 'float32x2' },
+          ],
+        }],
+      },
+      fragment: { module: rmod, entryPoint: 'fsMain', targets: [{ format: this.format }] },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+      multisample: ms,
+    });
+    this.bgPipe = d.createRenderPipeline({
+      layout: rLayout,
+      vertex: { module: rmod, entryPoint: 'vsBg' },
+      fragment: { module: rmod, entryPoint: 'fsBg', targets: [{ format: this.format }] },
+      depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
+      multisample: ms,
+    });
+    this.renderBind = d.createBindGroup({
+      layout: renderLayout,
+      entries: [
+        { binding: 0, resource: { buffer: this.frameUniform } },
+        { binding: 1, resource: { buffer: this.particles } },
+        { binding: 2, resource: { buffer: this.ids } },
+      ],
+    });
+  }
+
+  _makeSimBindGroups() {
+    const mk = (pin, pout) => this.device.createBindGroup({
+      layout: this.simLayout,
+      entries: [
+        { binding: 0, resource: { buffer: this.simUniform } },
+        { binding: 1, resource: { buffer: this.particles } },
+        { binding: 2, resource: { buffer: pin } },
+        { binding: 3, resource: { buffer: pout } },
+        { binding: 4, resource: { buffer: this.cellCount } },
+        { binding: 5, resource: { buffer: this.cellItems } },
+      ],
+    });
+    this.bgBA = mk(this.predB, this.predA); // reads B, writes A
+    this.bgAB = mk(this.predA, this.predB); // reads A, writes B
+  }
+
+  resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.floor(this.canvas.clientWidth * dpr));
+    const h = Math.max(1, Math.floor(this.canvas.clientHeight * dpr));
+    if (w === this.width && h === this.height) return;
+    this.width = this.canvas.width = w;
+    this.height = this.canvas.height = h;
+    this.aspect = w / h;
+    this.msaa?.destroy();
+    this.depth?.destroy();
+    this.msaa = this.device.createTexture({ size: [w, h], format: this.format, sampleCount: this.sampleCount, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    this.depth = this.device.createTexture({ size: [w, h], format: 'depth24plus', sampleCount: this.sampleCount, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    if (this.offscreen) {
+      this.offTex?.destroy();
+      this.offTex = this.device.createTexture({ size: [w, h], format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+    }
+
+    // Box: fixed height, width follows the viewport (portrait like the reference, but works anywhere).
+    const halfY = 5;
+    const halfX = Math.max(1.6, Math.min(halfY * this.aspect * 0.86, 9)) * (this.aspect < 1 ? 1 : 0.92);
+    if (!this.box || Math.abs(this.box[0] - halfX) > 0.05) this.setBox(halfX, halfY, 1.4, 0.55);
+
+    this.fov = (24 * Math.PI) / 180;
+    const fitY = (halfY * 1.12) / Math.tan(this.fov / 2);
+    const fitX = (halfX * 1.12) / (Math.tan(this.fov / 2) * this.aspect);
+    this.camDist = Math.max(fitY, fitX) + this.box[2];
+  }
+
+  // ---------------- per frame ----------------
+
+  /** Advance the simulation by dtReal seconds and draw (pass render=false to skip drawing). */
+  frame(dtReal, render = true) {
+    this.resize();
+    const prm = this.params;
+    const dt = Math.min(dtReal, 1 / 30);
+
+    // Release particles whose pop-out finished, then run due spawns.
+    for (let i = 0; i < this.capacity; i++) {
+      if (this.slotDying[i] >= 0 && this.time - this.slotDying[i] > 0.32) this._free(i);
+    }
+    this.time += dt;
+    if (this.pending.length) {
+      const due = [];
+      this.pending = this.pending.filter((e) => (e.t <= this.time ? (due.push(e), false) : true));
+      due.sort((a, b) => a.t - b.t);
+      for (const e of due) e.fn();
+    }
+    this.lists.forEach((l, si) => {
+      if (!l.dirty) return;
+      if (l.n) this.device.queue.writeBuffer(this.ids, si * this.capacity * 4, l.ids, 0, l.n);
+      l.dirty = false;
+    });
+
+    const d = this.device;
+    const enc = d.createCommandEncoder();
+    const steps = prm.substeps;
+    const h = dt / steps;
+    const wg = Math.ceil(this.capacity / 64);
+    const cg = Math.ceil(this.cellTotal / 64);
+    if (this.aliveCount > 0) {
+      for (let s = 0; s < steps; s++) {
+        // One uniform buffer per substep would be needed to vary data inside one submit;
+        // the only per-substep difference is shake, so we submit substeps separately.
+        this._writeSim(h, s === 0 ? this.shakeImpulse : 0);
+        const e = s === 0 ? enc : d.createCommandEncoder();
+        const pass = e.beginComputePass();
+        pass.setPipeline(this.pipes.predict); pass.setBindGroup(0, this.bgBA); pass.dispatchWorkgroups(wg);
+        pass.setPipeline(this.pipes.clearGrid); pass.dispatchWorkgroups(cg);
+        pass.setPipeline(this.pipes.insert); pass.setBindGroup(0, this.bgAB); pass.dispatchWorkgroups(wg);
+        let inA = true;
+        pass.setPipeline(this.pipes.solve);
+        for (let it = 0; it < prm.iterations; it++) {
+          pass.setBindGroup(0, inA ? this.bgAB : this.bgBA);
+          pass.dispatchWorkgroups(wg);
+          inA = !inA;
+        }
+        pass.setPipeline(this.pipes.finalize);
+        pass.setBindGroup(0, inA ? this.bgAB : this.bgBA);
+        pass.dispatchWorkgroups(wg);
+        pass.end();
+        if (s < steps - 1 || !render) d.queue.submit([e.finish()]);
+        else this._render(e);
+      }
+    } else if (render) {
+      this._render(enc);
+    }
+    this.shakeImpulse = 0;
+  }
+
+  _writeSim(h, shake) {
+    const p = this.params;
+    const b = new ArrayBuffer(112);
+    const f = new Float32Array(b), u = new Uint32Array(b);
+    f.set(this.box, 0);
+    f.set([0, -p.gravity, 0, h], 4);
+    f.set([p.drag, p.friction, p.faceCamera, p.popDuration], 8);
+    f.set([...this.gridOrigin, this.gridCell], 12);
+    u.set([...this.gridDims, this.capacity], 16);
+    f.set([p.relaxation, this.time, shake, p.maxSpeed], 20);
+    f.set([p.cohesion, p.spinDamping, 0, 0], 24);
+    this.device.queue.writeBuffer(this.simUniform, 0, b);
+  }
+
+  _render(enc) {
+    const eye = [0, 0, this.camDist];
+    const proj = perspective(this.fov, this.aspect, 0.1, this.camDist * 3);
+    const view = lookAt(eye, [0, 0, 0], [0, 1, 0]);
+    const fu = new Float32Array(36);
+    fu.set(mul(proj, view), 0);
+    fu.set([...eye, this.time], 16);
+    const L = [-0.45, 0.75, 0.65];
+    fu.set([...L, this.params.aoStrength], 20);
+    fu.set([...this.bg[0], this.box[2]], 24);
+    fu.set([...this.bg[1], this.params.size * 1.3], 28);
+    this.device.queue.writeBuffer(this.frameUniform, 0, fu);
+
+    const target = this.offscreen ? this.offTex : this.ctx.getCurrentTexture();
+    const pass = enc.beginRenderPass({
+      colorAttachments: [{
+        view: this.msaa.createView(),
+        resolveTarget: target.createView(),
+        loadOp: 'clear', storeOp: 'discard', clearValue: { r: 0.95, g: 0.93, b: 0.95, a: 1 },
+      }],
+      depthStencilAttachment: { view: this.depth.createView(), depthLoadOp: 'clear', depthClearValue: 1, depthStoreOp: 'discard' },
+    });
+    pass.setBindGroup(0, this.renderBind);
+    pass.setPipeline(this.bgPipe);
+    pass.draw(3);
+    pass.setPipeline(this.shapePipe);
+    pass.setVertexBuffer(0, this.vbuf);
+    pass.setIndexBuffer(this.ibuf, 'uint32');
+    this.lists.forEach((l, si) => {
+      if (!l.n) return;
+      const dr = this.draws[si];
+      pass.drawIndexed(dr.indexCount, l.n, dr.firstIndex, dr.baseVertex, si * this.capacity);
+    });
+    pass.end();
+    const cap = this._capture;
+    let readback = null;
+    if (cap) {
+      this._capture = null;
+      const bpr = Math.ceil((this.width * 4) / 256) * 256;
+      readback = this.device.createBuffer({ size: bpr * this.height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      enc.copyTextureToBuffer({ texture: target }, { buffer: readback, bytesPerRow: bpr }, [this.width, this.height]);
+      cap.bpr = bpr;
+    }
+    this.device.queue.submit([enc.finish()]);
+    if (cap) {
+      const { width, height, format } = this;
+      readback.mapAsync(GPUMapMode.READ).then(() => {
+        const src = new Uint8Array(readback.getMappedRange());
+        const rgba = new Uint8ClampedArray(width * height * 4);
+        const bgra = format === 'bgra8unorm';
+        for (let y = 0; y < height; y++)
+          for (let x = 0; x < width; x++) {
+            const s = y * cap.bpr + x * 4, d = (y * width + x) * 4;
+            rgba[d] = src[s + (bgra ? 2 : 0)]; rgba[d + 1] = src[s + 1]; rgba[d + 2] = src[s + (bgra ? 0 : 2)]; rgba[d + 3] = 255;
+          }
+        readback.destroy();
+        cap.resolve(new ImageData(rgba, width, height));
+      });
+    }
+  }
+
+  /** Read back the next rendered frame as ImageData (for tests, thumbnails, recording). */
+  capture() {
+    return new Promise((resolve) => { this._capture = { resolve }; });
+  }
+}

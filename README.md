@@ -1,0 +1,82 @@
+# PopFill
+
+A realtime WebGPU recreation of the "pop" look: soft clay shapes pop into existence,
+grow in a clump, then fall and pack a rounded box. Physics and rendering both run on
+the GPU; there is no build step and no dependency.
+
+![preview](docs/preview.png)
+
+## Run it
+
+```sh
+npm run dev        # or any static server: python3 -m http.server 8080
+# open http://localhost:8080
+```
+
+Needs a WebGPU browser (Chrome/Edge 113+, Safari 26+, Firefox 141+ on Windows).
+
+URL options: `?palette=candy`, `?shapes=daisy,heart`, `?capacity=12000`,
+`?kiosk` (hide the panel), `?nodemo` (start empty).
+
+## Controls
+
+| Action  | On screen | Keyboard | Gamepad (standard) |
+|---------|-----------|----------|--------------------|
+| Burst   | Burst / click the scene | Space | A |
+| Bloom   | Bloom     | B        | Y |
+| Fill    | Fill      | F        | X |
+| Shake   | Shake     | S        | B |
+| Clear   | Clear     | C        | Back |
+| Replay the reference sequence | Replay | R | Start |
+| Toggle a shape | shape chips | 1 to 7 | |
+| Hide panel | ☰ | H | |
+
+## Driving it from buttons
+
+Every input goes through one router (`src/input.js`), so a new button source only
+needs to call an action by name:
+
+```js
+popfill.trigger('burst', { shapes: ['heart'], count: 40, at: [0, 2, 0] });
+popfill.trigger('setShapes', { ids: ['daisy', 'clover'] });
+popfill.trigger('set', { gravity: 4 });
+```
+
+Already wired:
+
+- **On-screen buttons, keyboard, gamepad** (edge-detected each frame).
+- **JS API**: `window.popfill.trigger(name, args)`.
+- **postMessage**: `iframe.contentWindow.postMessage({ popfill: 'burst', args: {...} }, '*')`.
+- **BroadcastChannel `"popfill"`**: any same-origin page (a controller tab, a page
+  bridging WebSocket / WebSerial / WebMIDI hardware) can send
+  `{ action: 'bloom', args: {...} }`.
+
+Bindings are one line each, e.g. `input.bindKey('KeyH', 'burst', { shapes: ['heart'] })`
+or `input.bindPad(4, 'fill')`.
+
+## How it works
+
+- `src/popfill.js`: the system. CPU writes new particles into free slots and keeps
+  a per-shape id list, so each shape is one instanced draw.
+  Public API: `burst`, `bloom`, `fill`, `shake`, `clear`, `spawn`, `setShapes`,
+  `setPalette`, `set(params)`, `capture()`.
+- `src/shaders.js`: WGSL.
+  - Simulation: position-based dynamics on a uniform grid (predict, grid insert,
+    Jacobi contact solve x N, finalize), 3 substeps per frame. Shapes collide as
+    spheres, are kept inside a rounded-box SDF, and settled shapes are torqued to
+    face the viewer, like flowers pressed against glass.
+  - The pop is a damped spring on scale (about 12% overshoot), and the physics radius
+    follows it, so a popping shape shoves its neighbours.
+  - Rendering: wrap-diffuse "clay" shading with a warm terminator band, hemisphere
+    fill, soft spec, fresnel toward the background, and AO from baked mesh AO,
+    neighbour crowding and depth behind the front layer.
+- `src/shapes.js`: procedural puffy shapes built from a 2D outline `r(theta)`.
+  Add a shape by pushing an entry to `SHAPES` (petals, star, any star-shaped polygon).
+- `src/palette.js`: weighted petal and centre palettes. "Blossom" is sampled from the
+  reference clip.
+
+## Testing
+
+`scripts/smoke.cjs` runs the demo headless in Chromium with SwiftShader WebGPU,
+steps it frame by frame, fails on any console or WebGPU error, and writes captures
+to `shots/`. With a server on :8080: `npm run smoke`.
