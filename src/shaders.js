@@ -256,7 +256,7 @@ ${COMMON}
 
 struct Frame {
   viewProj: mat4x4f,
-  eye: vec4f,        // camera position, time
+  eye: vec4f,        // camera position, visual scale (1 / (1 + collision offset))
   light: vec4f,      // key light dir, ao strength
   bgTop: vec4f,      // linear rgb, front plane z
   bgBottom: vec4f,   // linear rgb, depth fade
@@ -299,7 +299,7 @@ fn toLinear(c: vec3f) -> vec3f { return pow(c, vec3f(2.2)); }
 fn vsMain(@location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) attr: vec2f,
           @builtin(instance_index) inst: u32) -> VOut {
   let p = P[ids[inst]];
-  let r = p.x.w * p.ex.z;
+  let r = p.x.w * p.ex.z * F.eye.w;   // mesh drawn inside its collider sphere
   let wp = qrot(p.q, pos * r) + p.x.xyz;
   var o: VOut;
   o.pos = F.viewProj * vec4f(wp, 1.0);

@@ -118,8 +118,23 @@ const spow = (x, e) => Math.sign(x) * Math.pow(Math.abs(x), e);
  * part 0 = body (petal colour), 1 = bead (centre colour).
  */
 export function buildShapeMesh(shape, opts = {}) {
-  if (shape.sdf) return buildSdfMesh(shape, opts);
-  return buildOutlineMesh(shape, opts);
+  const mesh = shape.sdf ? buildSdfMesh(shape, opts) : buildOutlineMesh(shape, opts);
+  return fitUnitSphere(mesh);
+}
+
+/**
+ * Scale a mesh so its true 3D bounding sphere (about the origin) has radius 1.
+ * The collider is a sphere of radius r, and the renderer draws the mesh at
+ * r / (1 + collisionOffset), so the visible shape always sits inside its collider
+ * with a margin that absorbs the solver's small residual overlaps.
+ */
+function fitUnitSphere(mesh) {
+  const v = mesh.vertices;
+  let m = 0;
+  for (let i = 0; i < v.length; i += 8) m = Math.max(m, Math.hypot(v[i], v[i + 1], v[i + 2]));
+  for (let i = 0; i < v.length; i += 8) { v[i] /= m; v[i + 1] /= m; v[i + 2] /= m; }
+  mesh.boundRadius = m;
+  return mesh;
 }
 
 /** Decode a baked SDF into a bilinear sampler f(x, y) in logo units (outer radius 1, negative inside). */

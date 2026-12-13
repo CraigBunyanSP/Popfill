@@ -28,14 +28,16 @@ export const DEFAULT_PARAMS = {
   friction: 0.06,
   faceCamera: 1.0,     // 0..1, how strongly settled shapes turn to face the viewer
   popDuration: 0.42,   // seconds for the scale spring
-  size: 0.4,           // base collision radius
+  size: 0.48,          // base collision radius (the visible mesh is drawn slightly smaller)
+  collisionOffset: 0.07, // collider = mesh bounding sphere x (1 + offset)
   sizeJitter: 0.35,    // +/- fraction
   relaxation: 1.5,
   cohesion: 0.06,
   spinDamping: 0.12,
   maxSpeed: 40,
-  substeps: 3,
-  iterations: 4,
+  packing: 0.68,       // fill() target: fraction of the box volume taken by colliders
+  substeps: 4,
+  iterations: 6,
   aoStrength: 1.0,     // baked + per-instance occlusion
   occlusion: 1.0,      // screen-space occlusion layer strength (0 = off)
   occlusionRadius: 0.55,
@@ -210,7 +212,9 @@ export class PopFill {
     const [hx, hy, hz] = this.box;
     const r = this.params.size;
     const avgVol = (4 / 3) * Math.PI * r ** 3 * (1 + this.params.sizeJitter ** 2);
-    return Math.min(this.capacity, Math.floor((8 * hx * hy * hz * 0.62) / avgVol));
+    // Walls exclude about half a radius of each side from the packable volume.
+    const vol = 8 * (hx - r * 0.5) * (hy - r * 0.5) * (hz - r * 0.5);
+    return Math.min(this.capacity, Math.floor((vol * this.params.packing) / avgVol));
   }
 
   shake(strength = 0.6) { this.shakeImpulse = Math.max(this.shakeImpulse, strength); }
@@ -303,7 +307,7 @@ export class PopFill {
   _initGpu() {
     const d = this.device;
     const cap = this.capacity;
-    this.particles = d.createBuffer({ size: cap * BYTES, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.particles = d.createBuffer({ size: cap * BYTES, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
     this.predA = d.createBuffer({ size: cap * 16, usage: GPUBufferUsage.STORAGE });
     this.predB = d.createBuffer({ size: cap * 16, usage: GPUBufferUsage.STORAGE });
     this.simUniform = d.createBuffer({ size: 112, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
@@ -331,6 +335,7 @@ export class PopFill {
 
     // --- meshes ---
     const meshes = SHAPES.map((s) => buildShapeMesh(s));
+    this.meshBounds = meshes.map((m) => m.boundRadius);
     let vCount = 0, iCount = 0;
     for (const m of meshes) { vCount += m.vertices.length / 8; iCount += m.indices.length; }
     const verts = new Float32Array(vCount * 8), inds = new Uint32Array(iCount);
@@ -375,7 +380,9 @@ export class PopFill {
       this.logoTex = d.createTexture({ size: [size, size], format: 'r8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
       d.queue.writeTexture({ texture: this.logoTex }, padded, { bytesPerRow: bpr }, [size, size]);
       this.logoInfo = d.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-      const reach = SHAPES.find((sh) => sh.twoTone)?.reach ?? 1.05;
+      // Mesh xy -> logo units: meshes are normalised by their bounding radius, then built at `reach`.
+      const si = SHAPES.findIndex((sh) => sh.twoTone);
+      const reach = si >= 0 ? (SHAPES[si].reach ?? 1.05) / this.meshBounds[si] : 1;
       d.queue.writeBuffer(this.logoInfo, 0, new Float32Array([extent, range, reach, 0]));
     }
     this.envSampler = d.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'clamp-to-edge' });
@@ -528,7 +535,8 @@ export class PopFill {
     // Box: fixed height, width follows the viewport (portrait like the reference, but works anywhere).
     const halfY = 5;
     const halfX = Math.max(1.6, Math.min(halfY * this.aspect * 0.86, 9)) * (this.aspect < 1 ? 1 : 0.92);
-    if (!this.box || Math.abs(this.box[0] - halfX) > 0.05) this.setBox(halfX, halfY, 1.4, 0.55);
+    const halfZ = Math.max(0.9, this.params.size * 2.3); // about two layers deep, so most shapes sit in the visible front layer
+    if (!this.box || Math.abs(this.box[0] - halfX) > 0.05 || Math.abs(this.box[2] - halfZ) > 0.01) this.setBox(halfX, halfY, halfZ, 0.55);
 
     this.fov = (24 * Math.PI) / 180;
     const fitY = (halfY * 1.12) / Math.tan(this.fov / 2);
@@ -617,7 +625,7 @@ export class PopFill {
     const view = lookAt(eye, [0, 0, 0], [0, 1, 0]);
     const fu = new Float32Array(40);
     fu.set(mul(proj, view), 0);
-    fu.set([...eye, this.time], 16);
+    fu.set([...eye, 1 / (1 + this.params.collisionOffset)], 16);
     const L = [-0.45, 0.75, 0.65];
     fu.set([...L, this.params.aoStrength], 20);
     fu.set([...this.bg[0], this.box[2]], 24);
@@ -691,6 +699,25 @@ export class PopFill {
         cap.resolve(new ImageData(rgba, width, height));
       });
     }
+  }
+
+  /** Debug/test: read particle state back. Returns [{ pos, r, q, shape }] for live slots. */
+  async readParticles() {
+    const size = this.capacity * BYTES;
+    const rb = this.device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const enc = this.device.createCommandEncoder();
+    enc.copyBufferToBuffer(this.particles, 0, rb, 0, size);
+    this.device.queue.submit([enc.finish()]);
+    await rb.mapAsync(GPUMapMode.READ);
+    const f = new Float32Array(rb.getMappedRange().slice(0));
+    rb.destroy();
+    const out = [];
+    for (let i = 0; i < this.capacity; i++) {
+      if (this.slotShape[i] < 0 || f[i * WORDS + 3] <= 0) continue;
+      const o = i * WORDS;
+      out.push({ pos: [f[o], f[o + 1], f[o + 2]], r: f[o + 3] * f[o + 22], q: [f[o + 8], f[o + 9], f[o + 10], f[o + 11]], shape: this.slotShape[i] });
+    }
+    return out;
   }
 
   /** Read back the next rendered frame as ImageData (for tests, thumbnails, recording). */

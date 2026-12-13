@@ -62,8 +62,11 @@ or `input.bindPad(4, 'fill')`.
   `setPalette`, `set(params)`, `capture()`.
 - `src/shaders.js`: WGSL.
   - Simulation: position-based dynamics on a uniform grid (predict, grid insert,
-    Jacobi contact solve x N, finalize), 3 substeps per frame. Shapes collide as
-    spheres, are kept inside a rounded-box SDF, and settled shapes are torqued to
+    Jacobi contact solve x 6, finalize), 4 substeps per frame. Each shape's collider is
+    an invisible sphere fitted to the mesh's true bounding sphere, and the mesh is drawn
+    at `1 / (1 + collisionOffset)` of it (7% by default), so solver slack never shows as
+    intersections. `npm run overlap` reports residual collider overlap. Shapes are kept
+    inside a rounded-box SDF, and settled shapes are torqued to
     face the viewer, like flowers pressed against glass.
   - The pop is a damped spring on scale (about 12% overshoot), and the physics radius
     follows it, so a popping shape shoves its neighbours.

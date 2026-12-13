@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "dev": "npx --yes serve -l 8080 .",
-    "smoke": "node scripts/smoke.cjs http://localhost:8080/ 12 4"
+    "smoke": "node scripts/smoke.cjs http://localhost:8080/ 12 4",
+    "overlap": "node scripts/overlap.cjs http://localhost:8080/ 14"
   }
 }

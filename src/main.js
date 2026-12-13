@@ -62,7 +62,7 @@ function runDemo() {
   pf.clear({ stagger: 0.3 });
   pf.after(0.5, live(() => {
     pf.set({ gravity: 1.5, cohesion: 0.08 });
-    pf.bloom({ at: [0, 2.2, 0], count: 220, duration: 4.2 });
+    pf.bloom({ at: [0, 2.2, 0], count: Math.round(pf.fillTarget() * 0.55), duration: 4.2 });
   }));
   pf.after(4.2, live(() => pf.set({ gravity: 14, cohesion: 0.04 })));
   pf.after(4.4, live(() => pf.fill({ duration: 4.5 })));
