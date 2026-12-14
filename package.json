@@ -1,0 +1,12 @@
+{
+  "name": "popfill",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Realtime WebGPU physics 'pop and fill' VFX with selectable shapes and button-driven actions.",
+  "type": "module",
+  "scripts": {
+    "dev": "npx --yes serve -l 8080 .",
+    "smoke": "node scripts/smoke.cjs http://localhost:8080/ 12 4",
+    "overlap": "node scripts/overlap.cjs http://localhost:8080/ 14"
+  }
+}
