@@ -207,6 +207,24 @@ export class PopFill {
     }
   }
 
+  /**
+   * Throw one shape in from the bottom edge, as if flicked onto the screen.
+   * x: 0..1 across the screen; vx, vy: flick velocity in screen-heights per second.
+   */
+  throwIn({ shape = null, x = 0.5, vx = 0, vy = 3, coat = null, size = 1.15 } = {}) {
+    const [hx, hy, hz] = this.box;
+    const r = this.params.size * size;
+    const px = Math.max(-hx + r, Math.min(hx - r, (x * 2 - 1) * hx * 0.9));
+    const speed = Math.min(this.params.maxSpeed * 0.9, 8 + vy * 5);
+    return this.spawn({
+      pos: [px, -hy + r * 1.1, hz * 0.3],
+      vel: [vx * 6, speed, -1],
+      shape: shape ?? undefined,
+      size, coat,
+      spin: [-(speed * 0.4), vx * 3, vx * 4],
+    });
+  }
+
   /** Estimate of how many particles pack the box. */
   fillTarget() {
     const [hx, hy, hz] = this.box;

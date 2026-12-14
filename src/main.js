@@ -2,6 +2,8 @@ import { PopFill } from './popfill.js';
 import { InputRouter } from './input.js';
 import { SHAPES, drawShapeIcon } from './shapes.js';
 import { PALETTES } from './palette.js';
+import { connectRelay, roomCode, controllerUrl } from './relay.js';
+import qrcode from './vendor/qrcode.js';
 
 const canvas = document.getElementById('view');
 const params = new URLSearchParams(location.search);
@@ -40,7 +42,9 @@ input
   })
   .define('setShapes', ({ ids }) => pf.setShapes(ids))
   .define('palette', ({ id }) => pf.setPalette(id))
-  .define('set', (a) => pf.set(a));
+  .define('set', (a) => pf.set(a))
+  .define('throw', (a) => pf.throwIn(a), { label: 'Throw' })
+  .define('phone', () => togglePhone(), { label: 'Phone' });
 
 input
   .bindKey('Space', 'burst')
@@ -48,7 +52,8 @@ input
   .bindKey('KeyF', 'fill')
   .bindKey('KeyS', 'shake')
   .bindKey('KeyC', 'clear')
-  .bindKey('KeyR', 'demo');
+  .bindKey('KeyR', 'demo')
+  .bindKey('KeyP', 'phone');
 SHAPES.forEach((s, i) => input.bindKey(`Digit${i + 1}`, 'toggleShape', { id: s.id }));
 
 // Standard gamepad: A burst, B shake, X fill, Y bloom, Back clear, Start replay.
@@ -68,6 +73,45 @@ function runDemo() {
   pf.after(4.4, live(() => pf.fill({ duration: 4.5 })));
 }
 
+// ---------------- throw from a phone ----------------
+// The screen joins a room named by a short code; the phone opens the same page
+// with #throw-<code> (from the QR) and sends 'throw' moments. They go through the
+// input router like any other button.
+const code = roomCode();
+const relay = connectRelay(code, 'screen');
+const sanitizeThrow = (d) => ({
+  shape: SHAPES.some((s) => s.id === d?.shape) ? d.shape : null,
+  x: Number.isFinite(d?.x) ? Math.min(1, Math.max(0, d.x)) : 0.5,
+  vx: Number.isFinite(d?.vx) ? Math.max(-4, Math.min(4, d.vx)) : 0,
+  vy: Number.isFinite(d?.vy) ? Math.max(0, Math.min(8, d.vy)) : 3,
+  coat: typeof d?.coat === 'boolean' ? d.coat : null,
+});
+relay.on('throw', (d) => input.trigger('throw', sanitizeThrow(d), 'phone'));
+
+const qrBox = document.getElementById('qr');
+let phones = 0;
+function renderQr() {
+  const url = controllerUrl(code);
+  const q = qrcode(0, 'M');
+  q.addData(url);
+  q.make();
+  document.getElementById('qr-code').innerHTML = q.createSvgTag({ cellSize: 6, margin: 2, scalable: true });
+  document.getElementById('qr-url').textContent = url;
+  updatePhoneStatus();
+}
+function updatePhoneStatus() {
+  const el = document.getElementById('qr-status');
+  if (relay.kind === 'room') el.textContent = phones ? `${phones} phone${phones > 1 ? 's' : ''} connected` : 'Waiting for a phone…';
+  else el.textContent = 'Open this page in Claude to connect a phone. Here it only reaches other tabs in this browser.';
+}
+relay.onKind = updatePhoneStatus;
+relay.onPeers((peers) => { phones = peers.filter((p) => (p.state ?? p.presence)?.role === 'phone').length; updatePhoneStatus(); });
+function togglePhone(show = qrBox.hidden) {
+  qrBox.hidden = !show;
+  if (show) renderQr();
+}
+document.getElementById('qr-close').onclick = () => togglePhone(false);
+
 canvas.addEventListener('pointerdown', (e) => {
   input.trigger('burst', { at: pf.screenToWorld(e.clientX, e.clientY), count: 28 }, 'pointer');
 });
@@ -82,7 +126,7 @@ SHAPES.forEach((s, i) => {
   b.title = `${s.label} (key ${i + 1})`;
   const c = document.createElement('canvas');
   c.width = c.height = 56;
-  const g = c.getContext('2d');
+  const g = c.getContext('2d', { willReadFrequently: true });
   const colours = ['#f3a9c6', '#ec6fa3', '#a6cf4c', '#f6823a', '#ef4a2c', '#c2b0ea', '#f5d3e1'];
   drawShapeIcon(g, s, 28, 28, 22, colours[i % colours.length], '#f5891f');
   const label = document.createElement('span');

@@ -36,6 +36,14 @@
     .hint { margin: 4px 0 6px; font-size: 11px; opacity: .55; }
     .foot { margin-top: 12px; opacity: .5; font-size: 11px; display: flex; justify-content: space-between; }
     #toggle-ui { position: fixed; top: 14px; right: 14px; width: 34px; height: 34px; border-radius: 50%; border: 1px solid var(--line); background: var(--panel); color: inherit; cursor: pointer; font-size: 16px; }
+    .actions .wide { grid-column: 1 / -1; }
+    #qr:not([hidden]) { position: fixed; inset: 0; display: grid; place-items: center; background: rgba(244,238,244,.55); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+    .qr-card { position: relative; width: min(340px, calc(100% - 32px)); padding: 20px; border-radius: 20px; background: #fff; box-shadow: 0 20px 60px rgba(74,61,72,.18); text-align: center; }
+    .qr-card h2 { font-size: 18px; text-transform: none; letter-spacing: 0; opacity: 1; margin: 0 0 6px; color: var(--ink); }
+    .qr-card p { margin: 0 0 10px; }
+    #qr-code svg { width: 100%; height: auto; display: block; }
+    #qr-close { position: absolute; top: 8px; right: 10px; width: 36px; height: 36px; border: 0; background: none; font-size: 24px; color: inherit; cursor: pointer; }
+    .url { font: 11px ui-monospace, monospace; opacity: .5; overflow-wrap: anywhere; }
     #fallback:not([hidden]) { position: fixed; inset: 0; display: grid; place-items: center; text-align: center; padding: 24px; }
   </style>
 </head>
@@ -57,6 +65,7 @@
       <button data-action="shake">Shake<kbd>S</kbd></button>
       <button data-action="clear">Clear<kbd>C</kbd></button>
       <button data-action="demo">Replay<kbd>R</kbd></button>
+      <button data-action="phone" class="wide">Throw from your phone<kbd>P</kbd></button>
     </div>
 
     <h2>Look</h2>
@@ -72,10 +81,21 @@
   </div>
   <button id="toggle-ui" title="Toggle panel (H)">☰</button>
 
+  <div id="qr" hidden>
+    <div class="qr-card">
+      <button id="qr-close" title="Close">×</button>
+      <h2>Throw from your phone</h2>
+      <p>Scan with your phone's camera. Sign in to Claude on the phone, then flick shapes up onto this screen.</p>
+      <div id="qr-code"></div>
+      <p id="qr-status" class="hint"></p>
+      <p id="qr-url" class="url"></p>
+    </div>
+  </div>
+
   <div id="fallback" hidden>
     <div><h1>WebGPU needed</h1><p id="fallback-msg"></p><p>Try a recent Chrome, Edge or Safari 26+.</p></div>
   </div>
 
-  <script type="module" src="./src/main.js"></script>
+  <script type="module" src="./src/boot.js"></script>
 </body>
 </html>

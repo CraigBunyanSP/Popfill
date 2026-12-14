@@ -54,6 +54,20 @@ Already wired:
 Bindings are one line each, e.g. `input.bindKey('KeyH', 'burst', { shapes: ['heart'] })`
 or `input.bindPad(4, 'fill')`.
 
+## Throw from your phone
+
+Press **P** (or "Throw from your phone") on the screen to show a QR code. The phone
+opens the same page with `#throw-<code>`, which loads a small controller
+(`src/controller.js`): pick a shape and finish, then flick it up. The flick's speed and
+direction arrive on the screen as the `throw` action, so the shape flies in from the
+bottom edge.
+
+The link between the devices is `src/relay.js`. When the page runs as a Claude
+artifact it uses the platform's `room` capability (both devices must be signed in to
+Claude with access to the artifact). Run locally, it falls back to a BroadcastChannel,
+which only reaches other tabs in the same browser. A self-hosted WebSocket relay would
+slot in behind the same `send`/`on` interface.
+
 ## How it works
 
 - `src/popfill.js`: the system. CPU writes new particles into free slots and keeps
