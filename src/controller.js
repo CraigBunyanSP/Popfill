@@ -3,7 +3,7 @@
 // through the input router as the 'throw' action.
 
 import { SHAPES, drawShapeIcon } from './shapes.js';
-import { connectRelay } from './relay.js';
+import { connectRelay, countRole } from './relay.js';
 
 const COLOURS = ['#ef4a2c', '#f3a9c6', '#a6cf4c', '#8d6fd0', '#f6823a', '#ec6fa3', '#7cc6f5', '#ffd166', '#c2b0ea', '#f5d3e1'];
 
@@ -31,18 +31,22 @@ export function startController(code) {
     .picker button { flex: none; scroll-snap-align: start; width: 64px; height: 72px; border-radius: 16px; border: 2px solid transparent; background: #fff; display: grid; place-items: center; font: 11px system-ui, sans-serif; color: #4a3d48; }
     .picker button.on { border-color: #ec6fa3; }
     .picker canvas { width: 36px; height: 36px; }
-    .finish { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 6px; }
-    .finish button { min-height: 44px; border-radius: 12px; border: 1px solid rgba(74,61,72,.15); background: #fff; font: 600 15px system-ui, sans-serif; color: #4a3d48; }
-    .finish button.on { background: #4a3d48; color: #fff; }
+    .finish, .count { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 6px; }
+    .count { grid-template-columns: repeat(4, 1fr); }
+    .count button, .finish button { min-height: 44px; border-radius: 12px; border: 1px solid rgba(74,61,72,.15); background: #fff; font: 600 15px system-ui, sans-serif; color: #4a3d48; }
+    .finish button.on, .count button.on { background: #4a3d48; color: #fff; }
+    .stack { position: absolute; inset: 0; pointer-events: none; }
   `;
   document.head.append(css);
 
   const root = document.createElement('div');
   root.className = 'ctl';
   root.innerHTML = `
-    <header><h1>Throw it</h1><span class="status">Connecting…</span></header>
+    <header><h1>Throw a bunch</h1><span class="status">Connecting…</span></header>
     <div class="stage"><div class="token"><canvas width="360" height="360"></canvas></div><p>Flick up to throw onto the screen</p></div>
-    <div><div class="picker"></div><div class="finish"><button data-coat="mix" class="on">Mix</button><button data-coat="gloss">Gloss</button><button data-coat="matte">Matte</button></div></div>`;
+    <div><div class="picker"></div>
+    <div class="count"><button data-n="1">1</button><button data-n="6">6</button><button data-n="15" class="on">15</button><button data-n="30">30</button></div>
+    <div class="finish"><button data-coat="mix" class="on">Mix</button><button data-coat="gloss">Gloss</button><button data-coat="matte">Matte</button></div></div>`;
   document.body.append(root);
 
   const status = root.querySelector('.status');
@@ -50,9 +54,12 @@ export function startController(code) {
   const tokenCanvas = token.querySelector('canvas');
   const picker = root.querySelector('.picker');
 
-  let shapeId = 'split';
+  // Tap shapes to add or remove them from the throw; a bunch mixes them.
+  const chosen = new Set(['split']);
+  let shapeId = 'split'; // the one drawn on the token (last tapped)
   let colour = COLOURS[0];
   let coat = 'mix';
+  let count = 15;
 
   const drawToken = () => {
     const g = tokenCanvas.getContext('2d', { willReadFrequently: true });
@@ -70,12 +77,20 @@ export function startController(code) {
     label.textContent = s.label;
     b.append(c, label);
     b.onclick = () => {
-      shapeId = s.id;
-      picker.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
+      if (chosen.has(s.id) && chosen.size > 1) chosen.delete(s.id);
+      else chosen.add(s.id);
+      b.classList.toggle('on', chosen.has(s.id));
+      shapeId = chosen.has(s.id) ? s.id : [...chosen][0];
       drawToken();
     };
     if (s.id === shapeId) b.classList.add('on');
     picker.append(b);
+  });
+  root.querySelectorAll('.count button').forEach((b) => {
+    b.onclick = () => {
+      count = Number(b.dataset.n);
+      root.querySelectorAll('.count button').forEach((x) => x.classList.toggle('on', x === b));
+    };
   });
   root.querySelectorAll('.finish button').forEach((b) => {
     b.onclick = () => {
@@ -96,7 +111,7 @@ export function startController(code) {
     }
   };
   relay.onKind = showStatus;
-  relay.onPeers((peers) => { screens = peers.filter((p) => p.state?.role === 'screen' || p.presence?.role === 'screen').length; showStatus(); });
+  relay.onPeers((peers) => { screens = countRole(peers, 'screen'); showStatus(); });
   showStatus();
 
   // ---- flick gesture ----
@@ -143,7 +158,8 @@ export function startController(code) {
 
   function throwIt(vx, vy, x01) {
     relay.send('throw', {
-      shape: shapeId,
+      shapes: [...chosen],
+      count,
       x: Math.min(1, Math.max(0, x01)),
       vx: Math.max(-4, Math.min(4, vx)),
       vy: Math.min(8, vy),

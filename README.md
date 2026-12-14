@@ -15,7 +15,7 @@ npm run dev        # or any static server: python3 -m http.server 8080
 
 Needs a WebGPU browser (Chrome/Edge 113+, Safari 26+, Firefox 141+ on Windows).
 
-URL options: `?palette=candy`, `?shapes=daisy,heart`, `?capacity=12000`,
+URL options: `?ss=1.5` (supersampling on top of 4x MSAA; default 2 on desktop, 1 on touch devices), `?palette=candy`, `?shapes=daisy,heart`, `?capacity=12000`,
 `?kiosk` (hide the panel), `?nodemo` (start empty).
 
 ## Controls
@@ -58,9 +58,11 @@ or `input.bindPad(4, 'fill')`.
 
 Press **P** (or "Throw from your phone") on the screen to show a QR code. The phone
 opens the same page with `#throw-<code>`, which loads a small controller
-(`src/controller.js`): pick a shape and finish, then flick it up. The flick's speed and
-direction arrive on the screen as the `throw` action, so the shape flies in from the
-bottom edge.
+(`src/controller.js`): pick one or more shapes, how many to throw (1, 6, 15 or 30)
+and a finish, then flick up. The whole handful goes as one message and arrives on the
+screen as the `throw` action: the shapes fan in from the bottom edge, staggered over a
+fraction of a second, with the flick's speed and direction. If the box is full, the
+oldest shapes pop out to make room.
 
 The link between the devices is `src/relay.js`. When the page runs as a Claude
 artifact it uses the platform's `room` capability (both devices must be signed in to

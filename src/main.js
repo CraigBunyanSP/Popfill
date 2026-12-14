@@ -2,7 +2,7 @@ import { PopFill } from './popfill.js';
 import { InputRouter } from './input.js';
 import { SHAPES, drawShapeIcon } from './shapes.js';
 import { PALETTES } from './palette.js';
-import { connectRelay, roomCode, controllerUrl } from './relay.js';
+import { connectRelay, roomCode, controllerUrl, countRole } from './relay.js';
 import qrcode from './vendor/qrcode.js';
 
 const canvas = document.getElementById('view');
@@ -15,6 +15,7 @@ try {
     palette: params.get('palette') || 'blossom',
     shapes: params.get('shapes')?.split(',') ?? null,
     offscreen: params.has('offscreen'),
+    params: params.has('ss') ? { renderScale: Number(params.get('ss')) } : {},
   });
 } catch (err) {
   document.getElementById('fallback').hidden = false;
@@ -80,7 +81,8 @@ function runDemo() {
 const code = roomCode();
 const relay = connectRelay(code, 'screen');
 const sanitizeThrow = (d) => ({
-  shape: SHAPES.some((s) => s.id === d?.shape) ? d.shape : null,
+  shapes: (Array.isArray(d?.shapes) ? d.shapes : [d?.shape]).filter((id) => SHAPES.some((s) => s.id === id)).slice(0, SHAPES.length),
+  count: Number.isFinite(d?.count) ? Math.max(1, Math.min(40, Math.round(d.count))) : 1,
   x: Number.isFinite(d?.x) ? Math.min(1, Math.max(0, d.x)) : 0.5,
   vx: Number.isFinite(d?.vx) ? Math.max(-4, Math.min(4, d.vx)) : 0,
   vy: Number.isFinite(d?.vy) ? Math.max(0, Math.min(8, d.vy)) : 3,
@@ -105,7 +107,7 @@ function updatePhoneStatus() {
   else el.textContent = 'Open this page in Claude to connect a phone. Here it only reaches other tabs in this browser.';
 }
 relay.onKind = updatePhoneStatus;
-relay.onPeers((peers) => { phones = peers.filter((p) => (p.state ?? p.presence)?.role === 'phone').length; updatePhoneStatus(); });
+relay.onPeers((peers) => { phones = countRole(peers, 'phone'); updatePhoneStatus(); });
 function togglePhone(show = qrBox.hidden) {
   qrBox.hidden = !show;
   if (show) renderQr();

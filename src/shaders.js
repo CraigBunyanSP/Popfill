@@ -473,7 +473,7 @@ fn fsAo(in: FsOut) -> @location(0) vec4f {
 // Upsample + small blur, multiplied onto the frame (blend: dst * src).
 @fragment
 fn fsComposite(in: FsOut) -> @location(0) vec4f {
-  let t = 1.0 / A.size.zw;
+  let t = 1.5 / A.size.zw;
   var ao = textureSampleLevel(aoTex, aoSamp, in.uv, 0.0).r * 0.4;
   ao += textureSampleLevel(aoTex, aoSamp, in.uv + vec2f(t.x, 0.0), 0.0).r * 0.15;
   ao += textureSampleLevel(aoTex, aoSamp, in.uv - vec2f(t.x, 0.0), 0.0).r * 0.15;

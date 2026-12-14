@@ -5,19 +5,21 @@
 // devices, with nothing to host. Outside it (local dev) we fall back to a
 // BroadcastChannel, which only reaches other tabs in the same browser.
 //
-// connectRelay(code, role) resolves immediately with a relay whose transport
-// lights up when ready: { send(topic, data), on(topic, fn), onPeers(fn), kind }.
+// connectRelay(code, role) returns at once; the transport lights up when ready:
+//   send(topic, data), on(topic, fn(data)), onPeers(fn(peers)), kind, onKind
+
+const TOPICS = ['throw'];
 
 export function connectRelay(code, role) {
   const handlers = new Map();
   const peerFns = new Set();
-  let send = () => false;
+  let transport = null; // (topic, data) => void
   const relay = {
     kind: 'connecting',
-    send: (topic, data) => send(topic, data),
+    onKind: null,
+    send(topic, data) { if (!transport) return false; transport(topic, data); return true; },
     on(topic, fn) { if (!handlers.has(topic)) handlers.set(topic, new Set()); handlers.get(topic).add(fn); return relay; },
     onPeers(fn) { peerFns.add(fn); return relay; },
-    onKind: null,
   };
   const deliver = (topic, data) => handlers.get(topic)?.forEach((fn) => { try { fn(data); } catch (e) { console.error(e); } });
   const setKind = (k) => { relay.kind = k; relay.onKind?.(k); };
@@ -26,8 +28,8 @@ export function connectRelay(code, role) {
   let bc = null;
   if ('BroadcastChannel' in window) {
     bc = new BroadcastChannel(`popfill-relay-${code}`);
-    bc.onmessage = (e) => e.data?.topic && deliver(e.data.topic, e.data.data);
-    send = (topic, data) => { bc.postMessage({ topic, data }); return true; };
+    bc.onmessage = (e) => { if (relay.kind === 'local' && e.data?.topic) deliver(e.data.topic, e.data.data); };
+    transport = (topic, data) => bc.postMessage({ topic, data });
     setKind('local');
   }
 
@@ -37,13 +39,12 @@ export function connectRelay(code, role) {
       const base = await window.claude.use('room');
       if (!base) return;
       const room = await base.join(`popfill-${code}`);
-      room.presence({ role });
-      room.onPeers((peers) => peerFns.forEach((fn) => fn(peers)));
-      for (const topic of ['throw', 'hello']) room.on(topic, (data) => deliver(topic, data));
-      // Handlers registered later on topics we didn't pre-subscribe still get wired:
-      const origOn = relay.on;
-      relay.on = (topic, fn) => { if (!['throw', 'hello'].includes(topic)) room.on(topic, (d) => deliver(topic, d)); return origOn(topic, fn); };
-      send = (topic, data) => { try { room.emit(topic, data); } catch (e) { console.warn('[popfill] room emit failed', e); } bc?.postMessage({ topic, data }); return true; };
+      room.presence({ role }).catch(() => {});
+      // Room messages arrive as { topic, data, peer, isMe, sameTab, ... }: hand on only `data`,
+      // and skip our own echo.
+      for (const topic of TOPICS) room.on(topic, (msg) => { if (!msg.sameTab) deliver(topic, msg.data); });
+      room.onPeers((change) => peerFns.forEach((fn) => fn(change.peers)));
+      transport = (topic, data) => { room.emit(topic, data).catch((e) => console.warn('[popfill] room emit failed', e)); };
       setKind('room');
     } catch (e) {
       console.warn('[popfill] room unavailable, using local relay only', e);
@@ -51,6 +52,9 @@ export function connectRelay(code, role) {
   })();
   return relay;
 }
+
+/** Count peers in a role (peers from onPeers; presence is set by each page). */
+export const countRole = (peers, role) => peers.filter((p) => p.presence?.role === role).length;
 
 /** Short room code, kept for this tab so a reload keeps the same QR. */
 export function roomCode() {

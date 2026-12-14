@@ -30,6 +30,8 @@ export const DEFAULT_PARAMS = {
   popDuration: 0.42,   // seconds for the scale spring
   size: 0.48,          // base collision radius (the visible mesh is drawn slightly smaller)
   collisionOffset: 0.07, // collider = mesh bounding sphere x (1 + offset)
+  // Supersampling over the device pixel ratio: 2 on desktop, 1 on touch devices to save battery.
+  renderScale: typeof matchMedia !== 'undefined' && matchMedia('(pointer: coarse)').matches ? 1 : 2,
   sizeJitter: 0.35,    // +/- fraction
   relaxation: 1.5,
   cohesion: 0.06,
@@ -211,18 +213,38 @@ export class PopFill {
    * Throw one shape in from the bottom edge, as if flicked onto the screen.
    * x: 0..1 across the screen; vx, vy: flick velocity in screen-heights per second.
    */
-  throwIn({ shape = null, x = 0.5, vx = 0, vy = 3, coat = null, size = 1.15 } = {}) {
+  throwIn({ shapes = [], shape = null, count = 1, x = 0.5, vx = 0, vy = 3, coat = null, size = 1.15 } = {}) {
     const [hx, hy, hz] = this.box;
-    const r = this.params.size * size;
-    const px = Math.max(-hx + r, Math.min(hx - r, (x * 2 - 1) * hx * 0.9));
-    const speed = Math.min(this.params.maxSpeed * 0.9, 8 + vy * 5);
-    return this.spawn({
-      pos: [px, -hy + r * 1.1, hz * 0.3],
-      vel: [vx * 6, speed, -1],
-      shape: shape ?? undefined,
-      size, coat,
-      spin: [-(speed * 0.4), vx * 3, vx * 4],
-    });
+    const pool = shapes.length ? shapes : shape ? [shape] : null;
+    const n = Math.max(1, Math.min(40, count | 0));
+    const base = Math.min(this.params.maxSpeed * 0.9, 8 + vy * 5);
+    for (let k = 0; k < n; k++) {
+      // A bunch leaves as a loose spray: staggered, fanned out, a little faster or slower each.
+      this.after(n > 1 ? (k / n) * 0.18 : 0, () => {
+        this._makeRoom();
+        const r = this.params.size * size;
+        const fan = n > 1 ? (Math.random() * 2 - 1) : 0;
+        const px = Math.max(-hx + r, Math.min(hx - r, (x * 2 - 1) * hx * 0.9 + fan * hx * 0.25));
+        const speed = base * (n > 1 ? 0.8 + Math.random() * 0.35 : 1);
+        this.spawn({
+          pos: [px, -hy + r * 1.1, (Math.random() * 2 - 1) * hz * 0.5],
+          vel: [vx * 6 + fan * 3, speed, (Math.random() - 0.5) * 2],
+          shapes: pool, size: size * (n > 1 ? 0.85 + Math.random() * 0.3 : 1), coat,
+          spin: [-(speed * 0.4), vx * 3 + fan * 2, vx * 4 + fan * 3],
+        });
+      });
+    }
+  }
+
+  /** When the box is full, pop the oldest shape out so a new one has room (no forced overlaps). */
+  _makeRoom() {
+    let dying = 0;
+    for (let i = 0; i < this.capacity; i++) if (this.slotDying[i] >= 0) dying++;
+    if (this.aliveCount - dying < this.fillTarget()) return;
+    let oldest = -1;
+    for (let i = 0; i < this.capacity; i++)
+      if (this.slotShape[i] >= 0 && this.slotDying[i] < 0 && (oldest < 0 || this.slotBorn[i] < this.slotBorn[oldest])) oldest = i;
+    if (oldest >= 0) this.kill(oldest);
   }
 
   /** Estimate of how many particles pack the box. */
@@ -250,7 +272,8 @@ export class PopFill {
   spawn({ pos, vel = [0, 0, 0], shapes = null, size = 1, parent = -1, shape = null, coat = null, orient = null, spin = null }) {
     if (!this.free.length) return -1;
     const id = this.free.pop();
-    const pool = shapes ? shapes.map((s) => (typeof s === 'number' ? s : shapeIndex(s))).filter((i) => i >= 0) : this.activeShapes;
+    let pool = shapes ? shapes.map((s) => (typeof s === 'number' ? s : shapeIndex(s))).filter((i) => i >= 0) : this.activeShapes;
+    if (!pool.length) pool = this.activeShapes;
     const si = shape != null ? (typeof shape === 'number' ? shape : shapeIndex(shape)) : pool[(Math.random() * pool.length) | 0];
     const radius = this.params.size * size * (1 + (Math.random() * 2 - 1) * this.params.sizeJitter);
     const q = orient ?? randomQuat();
@@ -519,9 +542,14 @@ export class PopFill {
   }
 
   resize() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = Math.max(1, Math.floor(this.canvas.clientWidth * dpr));
-    const h = Math.max(1, Math.floor(this.canvas.clientHeight * dpr));
+    // Anti-aliasing: 4x MSAA always, plus supersampling (render bigger than the
+    // screen, the browser filters it down) where there's headroom. renderScale
+    // multiplies the device pixel ratio; the total is capped at ~9.4 megapixels.
+    const cw = Math.max(1, this.canvas.clientWidth), ch = Math.max(1, this.canvas.clientHeight);
+    let scale = (window.devicePixelRatio || 1) * this.params.renderScale;
+    scale = Math.min(scale, Math.sqrt(9.4e6 / (cw * ch)), 4096 / Math.max(cw, ch));
+    const w = Math.max(1, Math.floor(cw * Math.max(scale, 0.5)));
+    const h = Math.max(1, Math.floor(ch * Math.max(scale, 0.5)));
     if (w === this.width && h === this.height) return;
     this.width = this.canvas.width = w;
     this.height = this.canvas.height = h;
@@ -679,7 +707,7 @@ export class PopFill {
       au.set(proj, 0);
       au.set(invert(proj), 16);
       au.set([this.width, this.height, this.aoSize[0], this.aoSize[1]], 32);
-      au.set([this.params.occlusionRadius, this.params.occlusion, 0.06, 0], 36);
+      au.set([this.params.occlusionRadius, this.params.occlusion, 0.1, 0], 36);
       this.device.queue.writeBuffer(this.aoUniform, 0, au);
       const ap = enc.beginRenderPass({ colorAttachments: [{ view: this.aoTex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 1, g: 1, b: 1, a: 1 } }] });
       ap.setPipeline(this.aoPipe);
